@@ -106,15 +106,31 @@ int main(int argc, char **argv) {
         {"config", "no"}, {"load-scripts", "no"}, {"terminal", "yes"},
         {"msg-level", "all=warn"}, {"vo", "null"}, {"hwdec", "no"},
         {"audio", "no"}, {"pause", "yes"}, {"screenshot-sw", "yes"},
-        {"sub-auto", "no"}, {"sub-files", argv[2]}, {"sid", "1"},
+        {"sub-auto", "no"}, {"sid", "no"}, {"secondary-sid", "no"},
+        {"keep-open", "yes"}, {"access-references", "no"}, {"autoload-files", "no"},
+        {"secondary-sub-ass-override", "no"},
         {"sub-ass-override", "no"}, {"embeddedfonts", "yes"}
     };
     for (size_t i = 0; i < sizeof(settings) / sizeof(*settings); ++i)
         check(mpv_set_option_string(ctx, settings[i][0], settings[i][1]), settings[i][0]);
     check(mpv_initialize(ctx), "initialize");
+    check(mpv_set_property_string(ctx, "sub-fonts-dir", "~~/fonts"), "sub-fonts-dir");
     const char *load[] = {"loadfile", argv[1], "replace", NULL};
     check(mpv_command(ctx, load), "loadfile");
     wait_for_frame(ctx);
+    // Mirror the iPhone runtime: add an external track after the first frame
+    // and select its SID only after checking the path in the track list.
+    const char *attach[] = {"sub-add", argv[2], "auto", "Mio", NULL};
+    check(mpv_command(ctx, attach), "sub-add");
+    char *count = mpv_get_property_string(ctx, "track-list/count");
+    char *path = mpv_get_property_string(ctx, "track-list/1/external-filename");
+    char *sid = mpv_get_property_string(ctx, "track-list/1/id");
+    if (!count || atoi(count) != 2 || !path || strcmp(path, argv[2]) || !sid)
+        fail("subtitle track not found after sub-add");
+    check(mpv_set_property_string(ctx, "sid", sid), "select external ASS");
+    mpv_free(count);
+    mpv_free(path);
+    mpv_free(sid);
     // The 36px-wide vector starts at x=20 and moves 80 px/s for three seconds.
     probe(ctx, "0.5", 78);
     probe(ctx, "2.5", 238);
