@@ -32,7 +32,7 @@ struct PlaybackSurface: UIViewRepresentable {
 final class MovieCanvas: UIView {
     private weak var session: PlaybackSession?
     private weak var video: MovieLayer?
-    private var pictureSize: CGSize = .zero
+    private var pictureAspect: CGFloat?
     private var observedID: String?
     private var lastClock: Double?
     private var lastFrame: CFTimeInterval = 0
@@ -86,12 +86,12 @@ final class MovieCanvas: UIView {
             session?.player.onFrame = { [weak self] in self?.receivedFrame() }
         }
         guard let session else { return }
-        let size = CGSize(width: CGFloat(session.metadata.width), height: CGFloat(session.metadata.height))
-        if observedID != session.movie.id || pictureSize != size || ambient != enabled {
+        let aspect = session.metadata.displayAspect
+        if observedID != session.movie.id || pictureAspect != aspect || ambient != enabled {
             let changed = observedID != session.movie.id
             if changed || !enabled { stopSampling() }
             observedID = session.movie.id
-            pictureSize = size
+            pictureAspect = aspect
             ambient = enabled
             if changed, enabled, active { pendingAmbientFade = session.opening.ambientFadeDuration }
             setNeedsLayout()
@@ -122,12 +122,13 @@ final class MovieCanvas: UIView {
         guard let video else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        video.contentsScale = window?.screen.nativeScale ?? traitCollection.displayScale
-        video.frame = pictureSize.width > 0 && pictureSize.height > 0 && !bounds.isEmpty
-            ? AVMakeRect(aspectRatio: pictureSize, insideRect: bounds) : bounds
-        video.drawableSize = CGSize(width: (video.bounds.width * video.contentsScale).rounded(),
-                                    height: (video.bounds.height * video.contentsScale).rounded())
-        layoutEdges(around: video.frame)
+        if let window {
+            let screen = window.screen
+            video.screenPixels = screen.nativeBounds.size
+            if video.contentsScale != screen.nativeScale { video.contentsScale = screen.nativeScale }
+        }
+        let picture = video.place(in: bounds, aspect: pictureAspect)
+        layoutEdges(around: picture)
         CATransaction.commit()
         if window != nil { session?.player.layoutReady() }
         refreshVisibility()
@@ -139,7 +140,7 @@ final class MovieCanvas: UIView {
         let length = sides ? bounds.width : bounds.height
         let space = sides ? bounds.width - picture.width : bounds.height - picture.height
         // Don't carry an unused entrance over to a later manual rotation.
-        if space <= 1, !bounds.isEmpty, pictureSize.width > 0, pictureSize.height > 0 {
+        if space <= 1, !bounds.isEmpty, pictureAspect != nil {
             pendingAmbientFade = nil
         }
         let depth = max(0, space * 0.5)

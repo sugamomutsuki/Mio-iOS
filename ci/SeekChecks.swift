@@ -25,6 +25,8 @@ struct SeekChecks {
 
         let manual = MovieOpening.manual
         precondition(manual.showsLoadingIndicator && manual.ambientFadeDuration == nil && manual.allowResume)
+        let selection = MovieOpening.playlist
+        precondition(!selection.showsLoadingIndicator && selection.ambientFadeDuration == 1 && selection.allowResume)
         for resume in [true, false] {
             let advance = MovieOpening.autoAdvance(allowResume: resume)
             precondition(!advance.showsLoadingIndicator && advance.ambientFadeDuration == 1)

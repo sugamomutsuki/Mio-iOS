@@ -46,7 +46,10 @@ struct MovieMetadata: Sendable {
     var videoBitRate: Double = 0
     var dynamicRange = "—"
 
-    var isLandscape: Bool { width > height }
+    // Keep coded dimensions for the information panel, display dimensions
+    // for the Metal layer (including rotation and non-square pixels).
+    private(set) var displayAspect: CGFloat?
+    var isLandscape: Bool { displayAspect.map { $0 > 1 } ?? (width > height) }
 
     var rows: [(label: String, value: String)] {
         let size = fileSize.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
@@ -94,6 +97,41 @@ struct MovieMetadata: Sendable {
         ["mp4", "m4v", "mov", "3gp", "3g2"].contains(url.pathExtension.lowercased())
     }
 
+    /// on_preloaded runs after demux and before track selection. Prefer the
+    /// default movie track and ignore album art. No second open or decode.
+    static func preloadedAspect(_ handle: OpaquePointer) -> CGFloat? {
+        var node = mpv_node()
+        guard mpv_get_property(handle, "track-list", MPV_FORMAT_NODE, &node) >= 0 else { return nil }
+        defer { mpv_free_node_contents(&node) }
+        guard node.format == MPV_FORMAT_NODE_ARRAY, let list = node.u.list?.pointee,
+              let tracks = list.values else { return nil }
+        var first: CGFloat?
+        for index in 0..<Int(list.num) {
+            let track = tracks[index]
+            guard track.format == MPV_FORMAT_NODE_MAP, let map = track.u.list?.pointee,
+                  let keys = map.keys, let values = map.values else { continue }
+            func field(_ name: String, _ type: mpv_format) -> mpv_node? {
+                for i in 0..<Int(map.num) where values[i].format == type {
+                    if let key = keys[i], String(cString: key) == name { return values[i] }
+                }
+                return nil
+            }
+            guard let type = field("type", MPV_FORMAT_STRING)?.u.string, String(cString: type) == "video",
+                  field("albumart", MPV_FORMAT_FLAG)?.u.flag != 1 else { continue }
+            func integer(_ key: String) -> Int64 { field(key, MPV_FORMAT_INT64)?.u.int64 ?? 0 }
+            let width = integer("demux-crop-w"), height = integer("demux-crop-h")
+            let par = field("demux-par", MPV_FORMAT_DOUBLE)?.u.double_ ?? 1
+            guard let ratio = VideoGeometry.aspect(
+                width: Double(width > 0 ? width : integer("demux-w")),
+                height: Double(height > 0 ? height : integer("demux-h")),
+                pixelAspect: par, rotation: Int(integer("demux-rotation"))
+            ) else { continue }
+            if field("default", MPV_FORMAT_FLAG)?.u.flag == 1 { return ratio }
+            if first == nil { first = ratio }
+        }
+        return first
+    }
+
     /// Call on the handle's owning queue once the file is loaded or the
     /// video decoder is configured. A demuxed size may precede the first frame.
     static func fromMPV(_ handle: OpaquePointer, url: URL) -> MovieMetadata {
@@ -125,6 +163,9 @@ struct MovieMetadata: Sendable {
         let swapped = abs(rotation % 180) == 90
         info.width = swapped ? height : width
         info.height = swapped ? width : height
+        info.displayAspect = VideoGeometry.aspect(
+            width: number("video-params/dw") ?? Double(width),
+            height: number("video-params/dh") ?? Double(height), rotation: rotation)
         info.frameRate = number("container-fps") ?? number("current-tracks/video/demux-fps") ?? 0
         info.videoBitRate = number("current-tracks/video/demux-bitrate") ?? number("video-bitrate") ?? 0
         info.videoCodec = codecLabel(value("current-tracks/video/codec"))

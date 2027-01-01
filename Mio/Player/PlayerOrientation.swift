@@ -6,17 +6,41 @@ import UIKit
 @MainActor
 final class MioOrientationDelegate: NSObject, UIApplicationDelegate {
     private static weak var landscapeWindow: UIWindow?
+    private static var landscapeMask: UIInterfaceOrientationMask = .landscape
 
     func application(_ application: UIApplication,
                      supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         guard let owner = Self.landscapeWindow, window == nil || owner === window else {
             return .portrait
         }
-        return .landscape
+        return Self.landscapeMask
     }
 
-    static func request(_ landscape: Bool, in window: UIWindow) {
-        landscapeWindow = landscape ? window : nil
+    static func landscapeDirection(in window: UIWindow) -> UIInterfaceOrientationMask {
+        // An interrupted opening or retry must finish on the same side.
+        if landscapeWindow === window, landscapeMask != .landscape { return landscapeMask }
+        if let side = window.windowScene?.effectiveGeometry.interfaceOrientation, side.isLandscape {
+            return side == .landscapeLeft ? .landscapeLeft : .landscapeRight
+        }
+        // UIDevice and UIInterface use opposite landscape names. For a phone
+        // held upright or lying flat, use the same side as our manual fallback.
+        return UIDevice.current.orientation == .landscapeRight ? .landscapeLeft : .landscapeRight
+    }
+
+    static func matches(_ mask: UIInterfaceOrientationMask, in window: UIWindow) -> Bool {
+        let wide = window.bounds.width > window.bounds.height
+        if mask == .portrait { return landscapeWindow == nil && !wide }
+        guard landscapeWindow === window, wide,
+              let side = window.windowScene?.effectiveGeometry.interfaceOrientation else { return false }
+        return (mask == .landscapeLeft && side == .landscapeLeft)
+            || (mask == .landscapeRight && side == .landscapeRight)
+    }
+
+    static func request(_ mask: UIInterfaceOrientationMask, in window: UIWindow) {
+        // Invalidating supported orientations can start a rotation immediately.
+        // Give UIKit the same single choice here and in the geometry request.
+        landscapeWindow = mask == .portrait ? nil : window
+        landscapeMask = mask
         var controller = window.rootViewController
         while let current = controller {
             current.setNeedsUpdateOfSupportedInterfaceOrientations()
@@ -24,26 +48,23 @@ final class MioOrientationDelegate: NSObject, UIApplicationDelegate {
         }
 
         guard let scene = window.windowScene else { return }
-        var mask: UIInterfaceOrientationMask = .portrait
-        if landscape {
-            // UIDevice and UIInterface use opposite landscape names.
-            switch UIDevice.current.orientation {
-            case .landscapeRight: mask = .landscapeLeft
-            case .landscapeLeft: mask = .landscapeRight
-            default: mask = .landscape
-            }
-        }
         // A request can be rejected or silently deferred during presentation.
         // PlayerViewport checks the resulting geometry in either case.
         scene.requestGeometryUpdate(.iOS(interfaceOrientations: mask)) { _ in }
     }
 
+    static func didSettle(in window: UIWindow) {
+        guard landscapeWindow === window, window.bounds.width > window.bounds.height else { return }
+        // Allow a subsequent physical turn without requesting a second rotation.
+        landscapeMask = .landscape
+    }
+
     static func restorePortrait(in window: UIWindow) {
-        request(false, in: window)
+        if !matches(.portrait, in: window) { request(.portrait, in: window) }
         Task { @MainActor [weak window] in
             try? await Task.sleep(for: .milliseconds(450))
             guard let window, landscapeWindow == nil, window.bounds.width > window.bounds.height else { return }
-            request(false, in: window)
+            request(.portrait, in: window)
         }
     }
 }
@@ -141,8 +162,11 @@ struct PlayerViewport<Content: View>: View {
         }
         .background(PlayerWindowAnchor(window: $window))
         .ignoresSafeArea()
+        .onAppear { UIDevice.current.beginGeneratingDeviceOrientationNotifications() }
+        // After presentation, a playlist change temporarily clears metadata.
+        // Only a real change of axis needs to trigger rotation at that point.
         .task(id: Request(window: window, landscape: session.landscape,
-                          known: session.orientationKnown, active: phase == .active, closing: closing)) {
+                          known: presented || session.orientationKnown, active: phase == .active, closing: closing)) {
             guard let window, phase == .active else { return }
             do {
                 if closing {
@@ -155,6 +179,7 @@ struct PlayerViewport<Content: View>: View {
             } catch { /* Superseded by a new orientation, scene phase or dismissal. */ }
         }
         .onDisappear {
+            UIDevice.current.endGeneratingDeviceOrientationNotifications()
             if let window, !session.subtitles.isPickingFile { MioOrientationDelegate.restorePortrait(in: window) }
         }
     }
@@ -188,6 +213,7 @@ struct PlayerViewport<Content: View>: View {
         try await rotate(to: session.landscape, in: window)
         try await Task.sleep(until: finish, clock: .continuous)
         try Task.checkCancellation()
+        MioOrientationDelegate.didSettle(in: window)
         presented = true
         target = nil
     }
@@ -195,7 +221,7 @@ struct PlayerViewport<Content: View>: View {
     private func close(in window: UIWindow) async throws {
         // Leave the frozen movie above the library during the system rotation.
         // UIKit publishes the new bounds before the rotation animation finishes.
-        let portrait = try await requestGeometry(false, in: window)
+        let portrait = try await requestGeometry(.portrait, in: window)
         try Task.checkCancellation()
         window.layoutIfNeeded()
         target = portrait && !reduceMotion ? session.source?.visibleFrame(for: session.movie, in: window) : nil
@@ -217,29 +243,34 @@ struct PlayerViewport<Content: View>: View {
     }
 
     private func rotate(to landscape: Bool, in window: UIWindow) async throws {
-        let matched = try await requestGeometry(landscape, in: window)
+        let direction: UIInterfaceOrientationMask = landscape
+            ? MioOrientationDelegate.landscapeDirection(in: window) : .portrait
+        let matched = try await requestGeometry(direction, in: window)
         try Task.checkCancellation()
         if matched {
             fallbackTarget = nil
             try await waitForRotation(in: window)
+            try Task.checkCancellation()
+            if presented { MioOrientationDelegate.didSettle(in: window) }
         } else {
             // Preserve manual switching under orientation lock. The geometry
             // check in body also disarms the fallback if UIKit finishes late.
             fallbackDegrees = landscape
-                ? (UIDevice.current.orientation == .landscapeRight ? -90 : 90)
+                ? (direction == .landscapeLeft ? -90 : 90)
                 : (window.windowScene?.effectiveGeometry.interfaceOrientation == .landscapeLeft ? 90 : -90)
             fallbackTarget = landscape
             if !reduceMotion { try await Task.sleep(for: .milliseconds(280)) }
         }
     }
 
-    private func requestGeometry(_ landscape: Bool, in window: UIWindow) async throws -> Bool {
+    private func requestGeometry(_ mask: UIInterfaceOrientationMask, in window: UIWindow) async throws -> Bool {
         for _ in 0..<2 {
             try Task.checkCancellation()
-            MioOrientationDelegate.request(landscape, in: window)
+            if MioOrientationDelegate.matches(mask, in: window) { return true }
+            MioOrientationDelegate.request(mask, in: window)
             for _ in 0..<22 {
                 try await Task.sleep(for: .milliseconds(16))
-                if (window.bounds.width > window.bounds.height) == landscape { return true }
+                if MioOrientationDelegate.matches(mask, in: window) { return true }
             }
         }
         return false

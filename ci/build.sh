@@ -44,6 +44,8 @@ check_swift() {
   "$tmp/$name"
 }
 check_swift HistoryChecks Mio/Library/VideoLibrary.swift Mio/Player/SubtitleFiles.swift
+bash ci/prepare-font.sh
+check_swift DisplayChecks Mio/Player/VideoGeometry.swift
 check_swift SeekChecks Mio/Player/PlaybackProgress.swift Mio/Player/EndMode.swift
 check_swift SubtitleChecks Mio/Player/SubtitleParser.swift Mio/Player/SubtitleFiles.swift Mio/Player/Subtitles.swift Mio/Library/VideoLibrary.swift
 
@@ -55,13 +57,15 @@ xcodebuild -project Mio.xcodeproj -scheme Mio -configuration Release \
 app="$tmp/BuildData/Build/Products/Release-iphoneos/Mio.app"
 info="$app/Info.plist"
 [[ -x "$app/Mio" ]] || fail "Missing Mio iPhone executable"
+cmp Resources/MioFonts/NotoSansCJKsc-Regular.otf "$app/MioFonts/NotoSansCJKsc-Regular.otf" || fail "Missing or damaged CJK font"
+[[ -s "$app/NotoSansCJK-OFL.txt" ]] || fail "Missing OFL notice"
 [[ -s "$app/Assets.car" ]] || fail "Missing compiled AppIcon.icon asset catalog"
 [[ ! -e "$app/embedded.mobileprovision" && ! -e "$app/_CodeSignature" ]] || fail "Expected unsigned build"
 plutil -lint "$info"
 property() { /usr/libexec/PlistBuddy -c "Print :$1" "$info"; }
 [[ "$(property CFBundleIdentifier)" == org.mioplayer.ios ]] || fail "Bundle identifier mismatch"
-[[ "$(property CFBundleShortVersionString)" == 1.0.0 ]] || fail "Version mismatch"
-[[ "$(property CFBundleVersion)" == 1 ]] || fail "Build number mismatch"
+[[ "$(property CFBundleShortVersionString)" == 1.0.1 ]] || fail "Version mismatch"
+[[ "$(property CFBundleVersion)" == 2 ]] || fail "Build number mismatch"
 [[ "$(property UIBackgroundModes:0)" == audio ]] || fail "Background audio is disabled"
 [[ "$(property UIFileSharingEnabled)" == true ]] || fail "Files sharing is disabled"
 [[ "$(property LSSupportsOpeningDocumentsInPlace)" == true ]] || fail "Open-in-place support is disabled"
@@ -73,7 +77,7 @@ done
 xcrun lipo "$app/Mio" -verify_arch arm64
 xcrun otool -L "$app/Mio" > "$tmp/libraries.txt"
 grep -Fq 'NowPlaying.framework/' "$tmp/libraries.txt" || fail "Missing system Now Playing framework"
-echo "Verified org.mioplayer.ios 1.0.0, arm64, AppIcon, Now Playing, background audio, Files sharing, open in place"
+echo "Verified org.mioplayer.ios 1.0.1, arm64, AppIcon, Now Playing, background audio, Files sharing, open in place"
 if xcrun assetutil --info "$app/Assets.car" > "$tmp/assets.json"; then
   grep -E '"(Name|AssetType)"' "$tmp/assets.json" | sed -n '1,25p' || true
 fi
@@ -81,7 +85,7 @@ fi
 mkdir -p "$tmp/Payload" output
 ditto --norsrc --noextattr --noqtn "$app" "$tmp/Payload/Mio.app"
 python3 ci/check_package.py "$tmp/Payload/Mio.app"
-ipa="output/Mio-1.0.0-unsigned.ipa"
+ipa="output/Mio-1.0.1-unsigned.ipa"
 (cd "$tmp" && /usr/bin/zip -qry Mio.ipa Payload)
 unzip -tq "$tmp/Mio.ipa"
 mv "$tmp/Mio.ipa" "$ipa"

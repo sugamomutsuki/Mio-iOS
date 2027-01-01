@@ -142,9 +142,28 @@ private extension SubtitleChecks {
         try files.createDirectory(at: fonts, withIntermediateDirectories: true)
         try Data([0]).write(to: fonts.appendingPathComponent("fake.ttf"))
         precondition(SubtitleFiles.fontsDirectory(for: movie.url) != nil)
+        let fallbackRoot = root.appendingPathComponent("MioFonts", isDirectory: true)
+        try files.createDirectory(at: fallbackRoot, withIntermediateDirectories: true)
+        let fallback = fallbackRoot.appendingPathComponent(SubtitleFontDirectory.fileName)
+        try Data([1]).write(to: fallback)
+        var temporary: URL?
+        do {
+            let collection = SubtitleFontDirectory(video: movie.url, fallback: fallback)
+            guard let directory = collection.url else { fatalError("Missing font directory") }
+            temporary = directory
+            try withExtendedLifetime(collection) {
+                let items = try files.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+                let values = try items.compactMap { try Data(contentsOf: $0).first }.sorted()
+                precondition(values == [0, 1])
+            }
+        }
+        if let temporary { precondition(!files.fileExists(atPath: temporary.path)) }
         let alias = fonts.appendingPathComponent("linked.ttf")
         try files.createSymbolicLink(at: alias, withDestinationURL: root)
         precondition(SubtitleFiles.fontsDirectory(for: movie.url) == nil)
+        let onlyFallback = SubtitleFontDirectory(video: movie.url, fallback: fallback)
+        precondition(onlyFallback.url?.path == fallbackRoot.path)
+        print("PASS • Sidecar fonts coexist with bundled fallback, unsafe packs are skipped")
 
         controller.attach(to: player, movie: movie)
         try await waitForLoad()

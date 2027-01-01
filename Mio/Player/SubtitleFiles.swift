@@ -112,3 +112,56 @@ extension SubtitleFiles {
         return nil
     }
 }
+
+/// libass accepts a single font directory. Point it straight at the application
+/// resources unless this movie also has a validated local font pack. The merged
+/// view is private to one playback core and lasts through lazy subtitle changes.
+final class SubtitleFontDirectory {
+    static let family = "Noto Sans CJK SC"
+    static let fileName = "NotoSansCJKsc-Regular.otf"
+
+    private let temporary: URL?
+    let url: URL?
+
+    init(video: URL, fallback: URL? = Bundle.main.url(forResource: SubtitleFontDirectory.fileName, withExtension: nil,
+                                                       subdirectory: "MioFonts")) {
+        let local = SubtitleFiles.fontsDirectory(for: video)
+        guard let fallback else {
+            temporary = nil
+            url = local
+            return
+        }
+        let files = FileManager.default
+        guard let local, let entries = try? files.contentsOfDirectory(at: local, includingPropertiesForKeys: nil) else {
+            temporary = nil
+            url = fallback.deletingLastPathComponent()
+            return
+        }
+
+        let scratch = files.temporaryDirectory.appendingPathComponent("MioFonts-" + UUID().uuidString,
+                                                                      isDirectory: true)
+        do {
+            try files.createDirectory(at: scratch, withIntermediateDirectories: false)
+            // Links stay inside the temporary directory. No font is ever written
+            // into the movie folder, which may be read-only or security scoped.
+            try files.createSymbolicLink(at: scratch.appendingPathComponent(Self.fileName),
+                                         withDestinationURL: fallback)
+            for (index, file) in entries.enumerated() {
+                let ext = file.pathExtension.lowercased()
+                guard ["ttf", "otf", "ttc", "otc"].contains(ext) else { continue }
+                try files.createSymbolicLink(at: scratch.appendingPathComponent("font-\(index).\(ext)"),
+                                             withDestinationURL: file)
+            }
+            temporary = scratch
+            url = scratch
+        } catch {
+            try? files.removeItem(at: scratch)
+            temporary = nil
+            url = fallback.deletingLastPathComponent()
+        }
+    }
+
+    deinit {
+        if let temporary { try? FileManager.default.removeItem(at: temporary) }
+    }
+}

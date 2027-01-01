@@ -101,6 +101,16 @@ final class PlaybackSession: ObservableObject, Identifiable {
         open(movie, via: .manual)
     }
 
+    /// Manual selection uses the same ordered folder snapshot as end-of-file
+    /// playback. Checkpoint only confirmed progress before replacing the item.
+    func selectMovie(id: Movie.ID) -> Bool {
+        guard sessionActive, ready, !scrubbing, id != movie.id,
+              let next = queue.first(where: { $0.id == id }) else { return false }
+        persist()
+        open(next, via: .playlist)
+        return true
+    }
+
     private func open(_ next: Movie, via origin: MovieOpening) {
         opening = origin
         loader?.cancel()

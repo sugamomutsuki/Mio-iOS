@@ -1,7 +1,27 @@
 import SwiftUI
 import AVFoundation
 
-private enum OverlayPage { case captions, speed, options, info }
+private enum OverlayPage {
+    case playlist, captions, speed, options, info
+
+    var width: CGFloat {
+        switch self {
+        case .playlist: return 332
+        case .captions: return 298
+        default: return 270
+        }
+    }
+
+    // Each button centre relative to the trailing edge of the capsule.
+    var buttonInset: CGFloat {
+        switch self {
+        case .playlist: return 240
+        case .captions: return 188
+        case .speed: return 133
+        case .options, .info: return 28
+        }
+    }
+}
 
 struct PlayerScreen: View {
     @ObservedObject var session: PlaybackSession
@@ -21,6 +41,7 @@ struct PlayerScreen: View {
     @State private var controls = true
     @State private var popup: OverlayPage?
     @State private var measuredHeight: CGFloat?
+    @ScaledMetric(relativeTo: .subheadline) private var playlistRowHeight: CGFloat = 56
     @State private var interaction = 0
     @State private var haptics = PlaybackHaptics()
     @State private var swipe: SeekOrigin?
@@ -107,7 +128,8 @@ struct PlayerScreen: View {
             swipe = nil
             jump = nil
             brightness.cancel()
-            if !ready { popup = nil }
+            // Keep the folder visible when a short clip ends during browsing.
+            if !ready, popup != .playlist { popup = nil }
         }
         .onChange(of: brightnessGesture) { _, enabled in
             if !enabled { brightness.restore() }
@@ -352,6 +374,13 @@ struct PlayerScreen: View {
 
     private var actionRow: some View {
         HStack(spacing: 0) {
+            if session.queue.count > 1 {
+                Button { openMenu(.playlist) } label: {
+                    Image(systemName: "list.bullet")
+                        .frame(width: 52, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("播放列表")
+            }
             Button { openMenu(.captions) } label: {
                 Image(systemName: subtitles.isEnabled ? "captions.bubble.fill" : "captions.bubble")
                     .frame(width: 52, height: 44).contentShape(Rectangle())
@@ -392,37 +421,17 @@ struct PlayerScreen: View {
                 .onTapGesture { closeMenu() }
                 .accessibilityHidden(true)
             if let page = popup, page != .info {
-                let width = min(page == .captions ? 298 : 270, size.width - 2 * side)
-                // Align each transition with the actual button centre in the action capsule.
-                let fromRight: CGFloat = page == .captions ? 188 : (page == .speed ? 133 : 28)
+                let width = min(page.width, size.width - 2 * side)
                 let height = min(available, measuredHeight ?? initialHeight(page))
-                let anchor = UnitPoint(x: max(0, (width - fromRight) / (width + side)),
+                let anchor = UnitPoint(x: max(0, (width - page.buttonInset) / (width + side)),
                                        y: (height - 22) / (height + clearance))
-                ScrollView {
-                    Group {
-                        switch page {
-                        case .captions: SubtitlePanel(controller: subtitles, haptics: haptics, close: closeMenu)
-                        case .speed: speedPanel
-                        case .options: optionsPanel
-                        case .info: EmptyView()
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { value in
-                        guard popup == page, value > 0, measuredHeight != value else { return }
-                        withAnimation(measuredHeight == nil || reduced ? nil : .snappy(duration: 0.23)) {
-                            measuredHeight = value
-                        }
-                    }
-                }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(width: width, height: height)
-                .pressablePanel(cornerRadius: 28)
-                .padding(.trailing, side)
-                .padding(.bottom, clearance)
-                .transition(reduced ? .opacity : .scale(scale: 0.16, anchor: anchor).combined(with: .opacity))
-                .zIndex(1)
+                menuContent(page)
+                    .frame(width: width, height: height)
+                    .pressablePanel(cornerRadius: 28)
+                    .padding(.trailing, side)
+                    .padding(.bottom, clearance)
+                    .transition(reduced ? .opacity : .scale(scale: 0.16, anchor: anchor).combined(with: .opacity))
+                    .zIndex(1)
             }
             if popup == .info {
                 MovieInfoPanel(metadata: session.metadata, close: closeMenu, dimming: 0.04)
@@ -433,15 +442,103 @@ struct PlayerScreen: View {
         .accessibilityHidden(popup == nil)
     }
 
+    @ViewBuilder private func menuContent(_ page: OverlayPage) -> some View {
+        if page == .playlist {
+            // Only visible rows participate in layout, even in very large folders.
+            playlistPanel
+        } else {
+            ScrollView {
+                Group {
+                    switch page {
+                    case .captions: SubtitlePanel(controller: subtitles, haptics: haptics, close: closeMenu)
+                    case .speed: speedPanel
+                    case .options: optionsPanel
+                    case .playlist, .info: EmptyView()
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { value in
+                    guard popup == page, value > 0, measuredHeight != value else { return }
+                    withAnimation(measuredHeight == nil || reduced ? nil : .snappy(duration: 0.23)) {
+                        measuredHeight = value
+                    }
+                }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
     // Measure the actual content, including the current subtitle page, tracks,
     // Dynamic Type, and error messages. Scroll only beyond the available height.
     private func initialHeight(_ page: OverlayPage) -> CGFloat {
         switch page {
+        case .playlist: return 61 + max(44, playlistRowHeight) * CGFloat(min(8, session.queue.count))
         case .speed: return 224
         case .options: return 154 + 44 * CGFloat(EndMode.allCases.count)
         case .captions: return 200
         case .info: return 0
         }
+    }
+
+    private var playlistPanel: some View {
+        VStack(spacing: 0) {
+            HStack {
+                Text("播放列表").font(.headline)
+                Spacer()
+                Button(action: closeMenu) {
+                    Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
+                        .frame(width: 30, height: 30)
+                        .glassEffect(.regular.interactive(), in: .circle)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .panelControl()
+                .accessibilityLabel("关闭")
+            }
+            .padding(.horizontal, 16)
+            Divider().padding(.horizontal, 16)
+            ScrollViewReader { reader in
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(session.queue) { movie in
+                            playlistRow(movie)
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .onChange(of: session.movie.id, initial: true) { _, id in
+                    withAnimation(nil) { reader.scrollTo(id, anchor: .center) }
+                }
+            }
+        }
+        .padding(.vertical, 8)
+    }
+
+    private func playlistRow(_ movie: Movie) -> some View {
+        let current = movie.id == session.movie.id
+        return Button {
+            if session.selectMovie(id: movie.id) { haptics.selection() }
+            closeMenu()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "checkmark").fontWeight(.semibold)
+                    .opacity(current ? 1 : 0).accessibilityHidden(true)
+                Text(movie.url.lastPathComponent)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .font(.subheadline)
+            .padding(.vertical, 6)
+            .frame(minHeight: max(44, playlistRowHeight))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PanelRowPress())
+        .accessibilityLabel(movie.url.lastPathComponent)
+        .accessibilityAddTraits(current ? .isSelected : [])
+        .disabled(!session.ready)
     }
 
     private var speedPanel: some View {

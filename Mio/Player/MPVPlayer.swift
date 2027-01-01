@@ -27,6 +27,32 @@ final class MovieLayer: CAMetalLayer {
         return drawable
     }
 
+    @MainActor var screenPixels = CGSize.zero
+
+    /// MPVKit's MoltenVK backend samples drawableSize at VO reconfiguration.
+    /// Changing that size after the first frame leaves the old viewport in
+    /// effect. Freeze bounds before VO setup and only reposition/scale later.
+    @MainActor func prepare(aspect: CGFloat?) {
+        guard let host = superlayer else { return }
+        let ratio = aspect ?? (host.bounds.height > 0 ? host.bounds.width / host.bounds.height : 16 / 9)
+        let pixels = VideoGeometry.drawable(aspect: ratio, screenPixels: screenPixels)
+        let scale = max(1, contentsScale)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        bounds = CGRect(x: 0, y: 0, width: pixels.width / scale, height: pixels.height / scale)
+        drawableSize = pixels
+        _ = place(in: host.bounds, aspect: ratio)
+        CATransaction.commit()
+    }
+
+    @MainActor func place(in container: CGRect, aspect: CGFloat?) -> CGRect {
+        guard !container.isEmpty, !bounds.isEmpty else { return container }
+        let target = VideoGeometry.fit(aspect: aspect ?? bounds.width / bounds.height, in: container)
+        position = CGPoint(x: target.midX, y: target.midY)
+        setAffineTransform(CGAffineTransform(scaleX: target.width / bounds.width, y: target.height / bounds.height))
+        return target
+    }
+
     // MoltenVK may briefly set a 1x1 drawable during a swapchain transition.
     override var drawableSize: CGSize {
         get { super.drawableSize }
@@ -54,6 +80,7 @@ private final class PlayerCore: @unchecked Sendable {
     private var handle: OpaquePointer?
     private var wake: DispatchSourceUserDataAdd?
     private var output: MovieLayer?
+    private var fonts: SubtitleFontDirectory?
     private var send: (@Sendable (PlayerEvent) -> Void)?
     private var url: URL?
     private var loaded = false
@@ -74,6 +101,9 @@ private final class PlayerCore: @unchecked Sendable {
             "vo": "gpu-next", "gpu-api": "vulkan", "gpu-context": "moltenvk",
             "access-references": "no", "hwdec": "videotoolbox", "pause": "yes", "keep-open": "yes",
             "sub-auto": "no", "sid": "no", "secondary-sid": "no",
+            // The host already aspect-fits the Metal layer. Never inset it again.
+            "keepaspect": "no",
+            "sub-font": SubtitleFontDirectory.family, "sub-font-provider": "auto",
             "embeddedfonts": "yes", "sub-ass-override": "no", "secondary-sub-ass-override": "no"
         ]
         guard mpv_set_option(h, "wid", MPV_FORMAT_INT64, &wid) >= 0,
@@ -93,6 +123,10 @@ private final class PlayerCore: @unchecked Sendable {
         for (name, value) in settings { mpv_set_option_string(h, name, value) }
         guard mpv_initialize(h) >= 0 else {
             mpv_destroy(h)
+            return false
+        }
+        guard mpv_hook_add(h, 4, "on_preloaded", 0) >= 0 else {
+            mpv_terminate_destroy(h)
             return false
         }
         handle = h
@@ -122,7 +156,11 @@ private final class PlayerCore: @unchecked Sendable {
             if url != nil {
                 send = nil
                 _ = execute(["stop"])
-                while mpv_wait_event(h, 0).pointee.event_id != MPV_EVENT_NONE {}
+                while true {
+                    let event = mpv_wait_event(h, 0).pointee
+                    if event.event_id == MPV_EVENT_NONE { break }
+                    if event.event_id == MPV_EVENT_HOOK { handleHook(event, on: h, sizing: false) }
+                }
             }
             url = file
             loaded = false
@@ -130,9 +168,10 @@ private final class PlayerCore: @unchecked Sendable {
             lastTick = 0
             ended = false
             send = event
-            let fonts = SubtitleFiles.fontsDirectory(for: file)?.path ?? "~~/fonts"
+            fonts = SubtitleFontDirectory(video: file)
+            let directory = fonts?.url?.path ?? "~~/fonts"
             for (key, value) in [("pause", "yes"), ("vid", background ? "no" : "auto"),
-                                 ("sid", "no"), ("secondary-sid", "no"), ("sub-fonts-dir", fonts)] {
+                                 ("sid", "no"), ("secondary-sid", "no"), ("sub-fonts-dir", directory)] {
                 mpv_set_property_string(h, key, value)
             }
             if !execute(["loadfile", file.path, "replace"]) {
@@ -149,6 +188,7 @@ private final class PlayerCore: @unchecked Sendable {
             mpv_set_wakeup_callback(h, nil, nil)
             mpv_terminate_destroy(h)
             handle = nil
+            fonts = nil
             wake?.cancel()
             wake = nil
             // Retain the output throughout teardown even after removing the view.
@@ -269,12 +309,24 @@ private final class PlayerCore: @unchecked Sendable {
         }
     }
 
+    private func handleHook(_ event: mpv_event, on h: OpaquePointer, sizing: Bool) {
+        guard let hook = event.data?.assumingMemoryBound(to: mpv_event_hook.self).pointee else { return }
+        defer { mpv_hook_continue(h, hook.id) }
+        guard sizing, let output else { return }
+        let aspect = MovieMetadata.preloadedAspect(h)
+        // This queue never runs on main and no main-thread caller waits on
+        // it. Commit the layer geometry before libmpv creates its swapchain.
+        DispatchQueue.main.sync { output.prepare(aspect: aspect) }
+    }
+
     private func drain() {
         guard let h = handle else { return }
         while true {
             let event = mpv_wait_event(h, 0).pointee
             switch event.event_id {
             case MPV_EVENT_NONE: return
+            case MPV_EVENT_HOOK:
+                handleHook(event, on: h, sizing: true)
             case MPV_EVENT_FILE_LOADED:
                 loaded = true
             case MPV_EVENT_SEEK:
@@ -355,7 +407,7 @@ final class MPVPlayer {
 
     func layoutReady() {
         guard !closed, let file = pendingURL, layer.superlayer != nil,
-              layer.bounds.width > 1, layer.bounds.height > 1 else { return }
+              layer.screenPixels.width > 1, layer.screenPixels.height > 1 else { return }
         pendingURL = nil
         let token = generation
         core.load(file, layer: layer) { [weak self] event in

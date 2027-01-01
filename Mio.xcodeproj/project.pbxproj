@@ -6,6 +6,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		2DF348A50000000000000024 /* MioFonts in Resources */ = {isa = PBXBuildFile; fileRef = 2DF348A50000000000000023 /* MioFonts */; };
 		2DF348A50000000000000020 /* MPVKit in Frameworks */ = {isa = PBXBuildFile; productRef = 2DF348A50000000000000021 /* MPVKit */; };
 		2DF348A50000000000000011 /* MioSearchUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2DF348A50000000000000012 /* MioSearchUITests.swift */; };
 /* End PBXBuildFile section */
@@ -21,6 +22,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		2DF348A50000000000000023 /* MioFonts */ = {isa = PBXFileReference; lastKnownFileType = folder; name = MioFonts; path = Resources/MioFonts; sourceTree = "<group>"; };
 		2DF348A50000000000000001 /* Mio.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Mio.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		2DF348A50000000000000012 /* MioSearchUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = MioSearchUITests.swift; path = ci/MioSearchUITests.swift; sourceTree = "<group>"; };
 		2DF348A50000000000000013 /* MioSearchUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MioSearchUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -67,6 +69,7 @@
 			isa = PBXGroup;
 			children = (
 				2DF348A50000000000000002 /* Mio */,
+				2DF348A50000000000000023 /* MioFonts */,
 				2DF348A50000000000000012 /* MioSearchUITests.swift */,
 				2DF348A50000000000000005 /* Products */,
 			);
@@ -172,7 +175,9 @@
 		2DF348A50000000000000008 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
-			files = ();
+			files = (
+				2DF348A50000000000000024 /* MioFonts in Resources */,
+			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		2DF348A50000000000000016 /* Resources */ = {
@@ -230,7 +235,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Mio/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Mio;
@@ -240,7 +245,7 @@
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks",);
-				MARKETING_VERSION = 1.0.0;
+				MARKETING_VERSION = 1.0.1;
 				PRODUCT_BUNDLE_IDENTIFIER = org.mioplayer.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
@@ -258,7 +263,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Mio/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Mio;
@@ -268,7 +273,7 @@
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks",);
-				MARKETING_VERSION = 1.0.0;
+				MARKETING_VERSION = 1.0.1;
 				PRODUCT_BUNDLE_IDENTIFIER = org.mioplayer.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
