@@ -7,6 +7,7 @@ on:
       - 'Mio.xcodeproj/**'
       - 'ci/*.swift'
       - 'ci/build.sh'
+      - 'ci/check_package.py'
       - 'Tests/**'
   workflow_dispatch:
 

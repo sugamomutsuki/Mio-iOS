@@ -80,6 +80,7 @@ fi
 
 mkdir -p "$tmp/Payload" output
 ditto --norsrc --noextattr --noqtn "$app" "$tmp/Payload/Mio.app"
+python3 ci/check_package.py "$tmp/Payload/Mio.app"
 ipa="output/Mio-1.0.0-unsigned.ipa"
 (cd "$tmp" && /usr/bin/zip -qry Mio.ipa Payload)
 unzip -tq "$tmp/Mio.ipa"
