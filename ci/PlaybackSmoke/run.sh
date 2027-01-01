@@ -13,6 +13,8 @@ trap 'rm -rf "$tmp"' EXIT
 cp probe.ass Package.swift "$tmp/"
 cp -R Sources "$tmp/"
 cd "$tmp"
-xcrun --sdk macosx swift build -c release --product PlaybackSmoke
+# This C host statically links a Swift object from the bundled mpv library.
+swift_lib="$(dirname "$(xcrun --find swiftc)")/../lib/swift/macosx"
+xcrun --sdk macosx swift build -c release --product PlaybackSmoke -Xlinker "-L$swift_lib"
 bin="$(xcrun --sdk macosx swift build -c release --show-bin-path)"
 "$bin/PlaybackSmoke" "$tmp/probe.mp4" "$tmp/probe.ass"
