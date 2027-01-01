@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 @main
@@ -15,7 +16,8 @@ struct DisplayChecks {
         // but the image started one strip too far to the right.
         let rect = VideoGeometry.fit(aspect: original, in: CGRect(origin: .zero, size: wide))
         precondition(abs(rect.minX - 140.44444) < 0.01 && rect.height == 706)
-        for aspect in [original, rotated, 1.0, 2.39, 4.0 / 3] {
+        let ratios: [CGFloat] = [original, rotated, 1.0, 2.39, 4.0 / 3]
+        for aspect in ratios {
             let pixels = VideoGeometry.drawable(aspect: aspect, screenPixels: wide)
             precondition(pixels == VideoGeometry.drawable(aspect: aspect, screenPixels: tall))
             for size in [tall, wide, tall, wide] {

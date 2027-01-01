@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 
 /// A movie has one display aspect even when the phone turns. Keep backing
