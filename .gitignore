@@ -7,3 +7,4 @@ build/
 checks/
 output/
 *.ipa
+/Resources/MioFonts/

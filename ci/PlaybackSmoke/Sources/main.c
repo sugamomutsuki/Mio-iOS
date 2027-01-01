@@ -7,6 +7,7 @@
 #include <mpv/client.h>
 #endif
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,11 +25,25 @@ static void check(int status, const char *operation) {
     }
 }
 
+static int sized = 0;
+
 static void wait_for_frame(mpv_handle *ctx) {
     int64_t deadline = mpv_get_time_us(ctx) + 10000000;
     while (mpv_get_time_us(ctx) < deadline) {
         mpv_event *e = mpv_wait_event(ctx, 0.2);
-        if (e->event_id == MPV_EVENT_PLAYBACK_RESTART) return;
+        if (e->event_id == MPV_EVENT_HOOK) {
+            uint64_t hook = ((mpv_event_hook *)e->data)->id;
+            int64_t w = 0, h = 0;
+            check(mpv_get_property(ctx, "track-list/0/demux-w", MPV_FORMAT_INT64, &w), "width before VO");
+            check(mpv_get_property(ctx, "track-list/0/demux-h", MPV_FORMAT_INT64, &h), "height before VO");
+            if (w != 320 || h != 180 || sized) fail("invalid preloaded dimensions");
+            sized = 1;
+            check(mpv_hook_continue(ctx, hook), "continue after sizing");
+        }
+        if (e->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+            if (!sized) fail("frame presented before sizing");
+            return;
+        }
         if (e->event_id == MPV_EVENT_END_FILE || e->event_id == MPV_EVENT_SHUTDOWN)
             fail("unexpected end of playback");
     }
@@ -46,7 +61,12 @@ static const mpv_node *field(const mpv_node *map, const char *key, mpv_format ty
     return NULL;
 }
 
-typedef struct { int red, green; double center_x; } Marks;
+typedef struct {
+    int red, green;
+    double center_x;
+    int ink_rows[3];
+    uint64_t glyphs[3][100];
+} Marks;
 
 static Marks screenshot(mpv_handle *ctx, const char *mode) {
     mpv_node image = {0};
@@ -69,11 +89,27 @@ static Marks screenshot(mpv_handle *ctx, const char *mode) {
                 marks.center_x += x;
             }
             if (y >= 80 && p[1] > 120 && p[0] < 100 && p[2] < 100) marks.green++;
+            // Each 64-pixel window is centred on an identically styled glyph.
+            if (y >= 80 && p[2] > 110 && p[0] < 100 && p[1] < 100) {
+                const int centers[] = {40, 104, 264};
+                for (int i = 0; i < 3; ++i) {
+                    int column = x - centers[i] + 32;
+                    if (column < 0 || column >= 64) continue;
+                    uint64_t *mask = &marks.glyphs[i][y - 80];
+                    if (!*mask) marks.ink_rows[i]++;
+                    *mask |= UINT64_C(1) << column;
+                }
+            }
         }
     }
     if (marks.red) marks.center_x /= marks.red;
     mpv_free_node_contents(&image);
     return marks;
+}
+
+static int has_subtitles(const Marks *marks) {
+    return marks->red || marks->green || marks->ink_rows[0] ||
+           marks->ink_rows[1] || marks->ink_rows[2];
 }
 
 static void probe(mpv_handle *ctx, const char *seconds, double expected_x) {
@@ -87,10 +123,17 @@ static void probe(mpv_handle *ctx, const char *seconds, double expected_x) {
     Marks styled = screenshot(ctx, "subtitles");
     printf("t=%.3f  plain(red=%d green=%d)  ASS(red=%d green=%d x=%.1f)\n",
            pos, plain.red, plain.green, styled.red, styled.green, styled.center_x);
-    if (plain.red || plain.green) fail("unsubtitled image contains ASS graphics");
+    if (has_subtitles(&plain)) fail("unsubtitled image contains ASS graphics");
     if (expected_x < 0) {
-        if (styled.red || styled.green) fail("expired subtitles still visible");
+        if (has_subtitles(&styled)) fail("expired subtitles still visible");
     } else {
+        // A missing font can produce three visible but identical boxes. Check
+        // the short stroke of 一 and the distinct masks of 简 and 繁.
+        const int *rows = styled.ink_rows;
+        printf("CJK ink rows: 一=%d 简=%d 繁=%d\n", rows[0], rows[1], rows[2]);
+        if (rows[0] < 1 || rows[0] > 9 || rows[1] < 15 || rows[2] < 15 ||
+            !memcmp(styled.glyphs[1], styled.glyphs[2], sizeof styled.glyphs[1]))
+            fail("missing or repeated fallback CJK glyphs");
         if (styled.green < 16) fail("styled green text missing");
         if (styled.red < 500 || fabs(styled.center_x - expected_x) > 14)
             fail("animated ASS drawing missing or misplaced");
@@ -98,7 +141,7 @@ static void probe(mpv_handle *ctx, const char *seconds, double expected_x) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) fail("expected MP4 and ASS paths");
+    if (argc != 4) fail("expected MP4, ASS and font directory paths");
     alarm(45);
     mpv_handle *ctx = mpv_create();
     if (!ctx) fail("mpv_create failed");
@@ -106,15 +149,17 @@ int main(int argc, char **argv) {
         {"config", "no"}, {"load-scripts", "no"}, {"terminal", "yes"},
         {"msg-level", "all=warn"}, {"vo", "null"}, {"hwdec", "no"},
         {"audio", "no"}, {"pause", "yes"}, {"screenshot-sw", "yes"},
-        {"sub-auto", "no"}, {"sid", "no"}, {"secondary-sid", "no"},
+        {"keepaspect", "no"}, {"sub-auto", "no"}, {"sid", "no"}, {"secondary-sid", "no"},
         {"keep-open", "yes"}, {"access-references", "no"}, {"autoload-files", "no"},
         {"secondary-sub-ass-override", "no"},
+        {"sub-font", "Noto Sans CJK SC"}, {"sub-font-provider", "auto"},
         {"sub-ass-override", "no"}, {"embeddedfonts", "yes"}
     };
     for (size_t i = 0; i < sizeof(settings) / sizeof(*settings); ++i)
         check(mpv_set_option_string(ctx, settings[i][0], settings[i][1]), settings[i][0]);
     check(mpv_initialize(ctx), "initialize");
-    check(mpv_set_property_string(ctx, "sub-fonts-dir", "~~/fonts"), "sub-fonts-dir");
+    check(mpv_set_property_string(ctx, "sub-fonts-dir", argv[3]), "sub-fonts-dir");
+    check(mpv_hook_add(ctx, 4, "on_preloaded", 0), "watch dimensions before video configuration");
     const char *load[] = {"loadfile", argv[1], "replace", NULL};
     check(mpv_command(ctx, load), "loadfile");
     wait_for_frame(ctx);
@@ -137,6 +182,6 @@ int main(int argc, char **argv) {
     probe(ctx, "3.5", -1);
     probe(ctx, "0.5", 78);
     mpv_terminate_destroy(ctx);
-    puts("PlaybackSmoke passed: decoded frame, styled text, moving ASS drawing, end time, backward seek.");
+    puts("PlaybackSmoke passed: decoded frame, styled text, CJK fallback, moving ASS drawing, end time, backward seek.");
     return EXIT_SUCCESS;
 }
