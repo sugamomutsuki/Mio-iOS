@@ -1,0 +1,126 @@
+// Headless regression probe for the actual MPVKit libmpv/libass binaries.
+#if __has_include(<Libmpv/client.h>)
+#include <Libmpv/client.h>
+#elif __has_include(<Libmpv/mpv/client.h>)
+#include <Libmpv/mpv/client.h>
+#else
+#include <mpv/client.h>
+#endif
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+static void fail(const char *message) {
+    fprintf(stderr, "PlaybackSmoke: %s\n", message);
+    exit(EXIT_FAILURE);
+}
+
+static void check(int status, const char *operation) {
+    if (status < 0) {
+        fprintf(stderr, "PlaybackSmoke: %s: %s\n", operation, mpv_error_string(status));
+        exit(EXIT_FAILURE);
+    }
+}
+
+static void wait_for_frame(mpv_handle *ctx) {
+    int64_t deadline = mpv_get_time_us(ctx) + 10000000;
+    while (mpv_get_time_us(ctx) < deadline) {
+        mpv_event *e = mpv_wait_event(ctx, 0.2);
+        if (e->event_id == MPV_EVENT_PLAYBACK_RESTART) return;
+        if (e->event_id == MPV_EVENT_END_FILE || e->event_id == MPV_EVENT_SHUTDOWN)
+            fail("unexpected end of playback");
+    }
+    fail("timeout waiting for a decoded frame");
+}
+
+static const mpv_node *field(const mpv_node *map, const char *key, mpv_format type) {
+    if (map->format != MPV_FORMAT_NODE_MAP) fail("expected a screenshot map");
+    mpv_node_list *list = map->u.list;
+    for (int i = 0; i < list->num; ++i) {
+        if (!strcmp(key, list->keys[i]) && list->values[i].format == type)
+            return &list->values[i];
+    }
+    fail("missing screenshot field");
+    return NULL;
+}
+
+typedef struct { int red, green; double center_x; } Marks;
+
+static Marks screenshot(mpv_handle *ctx, const char *mode) {
+    mpv_node image = {0};
+    const char *args[] = {"screenshot-raw", mode, "rgba", NULL};
+    check(mpv_command_ret(ctx, args, &image), mode);
+    const int64_t width = field(&image, "w", MPV_FORMAT_INT64)->u.int64;
+    const int64_t height = field(&image, "h", MPV_FORMAT_INT64)->u.int64;
+    const int64_t stride = field(&image, "stride", MPV_FORMAT_INT64)->u.int64;
+    const mpv_byte_array *bytes = field(&image, "data", MPV_FORMAT_BYTE_ARRAY)->u.ba;
+    if (width != 320 || height != 180 || stride < 4 * width || !bytes || !bytes->data ||
+        (size_t)stride > bytes->size / height)
+        fail("unexpected screenshot geometry");
+    Marks marks = {0};
+    for (int y = 0; y < height; ++y) {
+        const unsigned char *row = (const unsigned char *)bytes->data + y * stride;
+        for (int x = 0; x < width; ++x) {
+            const unsigned char *p = row + x * 4;
+            if (y < 80 && p[0] > 140 && p[1] < 85 && p[2] < 85) {
+                marks.red++;
+                marks.center_x += x;
+            }
+            if (y >= 80 && p[1] > 120 && p[0] < 100 && p[2] < 100) marks.green++;
+        }
+    }
+    if (marks.red) marks.center_x /= marks.red;
+    mpv_free_node_contents(&image);
+    return marks;
+}
+
+static void probe(mpv_handle *ctx, const char *seconds, double expected_x) {
+    const char *seek[] = {"seek", seconds, "absolute+exact", NULL};
+    check(mpv_command(ctx, seek), "seek");
+    wait_for_frame(ctx);
+    double pos;
+    check(mpv_get_property(ctx, "time-pos", MPV_FORMAT_DOUBLE, &pos), "time-pos");
+    if (!isfinite(pos) || fabs(pos - atof(seconds)) > 0.15) fail("incorrect seek time");
+    Marks plain = screenshot(ctx, "video");
+    Marks styled = screenshot(ctx, "subtitles");
+    printf("t=%.3f  plain(red=%d green=%d)  ASS(red=%d green=%d x=%.1f)\n",
+           pos, plain.red, plain.green, styled.red, styled.green, styled.center_x);
+    if (plain.red || plain.green) fail("unsubtitled image contains ASS graphics");
+    if (expected_x < 0) {
+        if (styled.red || styled.green) fail("expired subtitles still visible");
+    } else {
+        if (styled.green < 16) fail("styled green text missing");
+        if (styled.red < 500 || fabs(styled.center_x - expected_x) > 14)
+            fail("animated ASS drawing missing or misplaced");
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc != 3) fail("expected MP4 and ASS paths");
+    alarm(45);
+    mpv_handle *ctx = mpv_create();
+    if (!ctx) fail("mpv_create failed");
+    const char *settings[][2] = {
+        {"config", "no"}, {"load-scripts", "no"}, {"terminal", "yes"},
+        {"msg-level", "all=warn"}, {"vo", "null"}, {"hwdec", "no"},
+        {"audio", "no"}, {"pause", "yes"}, {"screenshot-sw", "yes"},
+        {"sub-auto", "no"}, {"sub-files", argv[2]}, {"sid", "1"},
+        {"sub-ass-override", "no"}, {"embeddedfonts", "yes"}
+    };
+    for (size_t i = 0; i < sizeof(settings) / sizeof(*settings); ++i)
+        check(mpv_set_option_string(ctx, settings[i][0], settings[i][1]), settings[i][0]);
+    check(mpv_initialize(ctx), "initialize");
+    const char *load[] = {"loadfile", argv[1], "replace", NULL};
+    check(mpv_command(ctx, load), "loadfile");
+    wait_for_frame(ctx);
+    // The 36px-wide vector starts at x=20 and moves 80 px/s for three seconds.
+    probe(ctx, "0.5", 78);
+    probe(ctx, "2.5", 238);
+    probe(ctx, "3.5", -1);
+    probe(ctx, "0.5", 78);
+    mpv_terminate_destroy(ctx);
+    puts("PlaybackSmoke passed: decoded frame, styled text, moving ASS drawing, end time, backward seek.");
+    return EXIT_SUCCESS;
+}

@@ -1,0 +1,22 @@
+name: Verify ASS rendering with libmpv
+on:
+  push:
+    paths:
+      - 'ci/PlaybackSmoke/**'
+      - 'Mio.xcodeproj/project.pbxproj'
+      - 'Mio/Player/Subtitle*.swift'
+      - 'Mio/Player/MPVPlayer.swift'
+      - '.github/workflows/subtitles.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  subtitles:
+    runs-on: xcode-27
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Check the subtitle renderer on macOS
+        run: bash ci/PlaybackSmoke/run.sh
