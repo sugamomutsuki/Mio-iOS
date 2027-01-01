@@ -1,0 +1,123 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.37255,0.79599,0.98765,1.00000",
+          "srgb:0.35490,0.12941,0.76863,1.00000"
+        ],
+        "orientation": {
+          "start": { "x": 0.1, "y": 0 },
+          "stop": { "x": 0.76, "y": 0.87 }
+        }
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.14314,0.16471,0.45100,1.00000",
+          "srgb:0.07111,0.02941,0.15500,1.00000"
+        ]
+      }
+    },
+    {
+      "appearance": "tinted",
+      "value": { "solid": "extended-gray:0.08000,1.00000" }
+    }
+  ],
+  "groups": [
+    {
+      "name": "Play",
+      "layers": [
+        {
+          "name": "Play",
+          "image-name": "Play.svg",
+          "glass": true,
+          "fill-specializations": [
+            { "value": { "solid": "srgb:1.00000,1.00000,1.00000,1.00000" } },
+            { "appearance": "tinted", "value": { "solid": "extended-gray:1.00000,1.00000" } }
+          ]
+        }
+      ],
+      "shadow": { "kind": "neutral", "opacity": 0.26 },
+      "specular": true,
+      "translucency": { "enabled": false, "value": 0.0 }
+    },
+    {
+      "name": "Tide",
+      "layers": [
+        {
+          "name": "Tide",
+          "image-name": "Tide.svg",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "srgb:0.67904,0.85290,1.00000,1.00000",
+                  "srgb:0.47451,0.28235,0.92941,1.00000"
+                ],
+                "orientation": {
+                  "start": { "x": 1, "y": 0.53 },
+                  "stop": { "x": 0.35, "y": 1 }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "srgb:0.48627,0.57373,0.96392,1.00000",
+                  "srgb:0.23137,0.14797,0.60765,1.00000"
+                ]
+              }
+            },
+            { "appearance": "tinted", "value": { "solid": "extended-gray:0.47000,1.00000" } }
+          ]
+        }
+      ],
+      "shadow": { "kind": "neutral", "opacity": 0.14 },
+      "specular": true,
+      "translucency": { "enabled": true, "value": 0.15 }
+    },
+    {
+      "name": "Swell",
+      "layers": [
+        {
+          "name": "Swell",
+          "image-name": "Swell.svg",
+          "glass": true,
+          "fill-specializations": [
+            {
+              "value": {
+                "linear-gradient": [
+                  "srgb:0.57315,0.50203,0.98914,1.00000",
+                  "srgb:0.21176,0.11373,0.65490,1.00000"
+                ],
+                "orientation": {
+                  "start": { "x": 0, "y": 0.39 },
+                  "stop": { "x": 0.52, "y": 0.9 }
+                }
+              }
+            },
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "srgb:0.37406,0.30824,0.92020,1.00000",
+                  "srgb:0.12222,0.06843,0.38196,1.00000"
+                ]
+              }
+            },
+            { "appearance": "tinted", "value": { "solid": "extended-gray:0.25000,1.00000" } }
+          ]
+        }
+      ],
+      "shadow": { "kind": "neutral", "opacity": 0.1 },
+      "specular": true,
+      "translucency": { "enabled": true, "value": 0.1 }
+    }
+  ],
+  "supported-platforms": { "squares": ["iOS"] }
+}
