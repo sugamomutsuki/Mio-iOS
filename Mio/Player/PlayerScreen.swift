@@ -15,10 +15,9 @@ private enum OverlayPage {
     // Each button centre relative to the trailing edge of the capsule.
     var buttonInset: CGFloat {
         switch self {
-        case .playlist: return 240
-        case .captions: return 188
-        case .speed: return 133
-        case .options, .info: return 28
+        case .playlist: return 182
+        case .captions: return 130
+        case .options, .speed, .info: return 28
         }
     }
 }
@@ -139,7 +138,9 @@ struct PlayerScreen: View {
         }
         .onChange(of: voiceOver) { _, enabled in if enabled { showControls() } }
         .accessibilityAction(.escape) {
-            if popup != nil { closeMenu() } else { dismiss() }
+            if popup == .speed { openMenu(.options) }
+            else if popup != nil { closeMenu() }
+            else { dismiss() }
         }
     }
 
@@ -374,25 +375,17 @@ struct PlayerScreen: View {
 
     private var actionRow: some View {
         HStack(spacing: 0) {
-            if session.queue.count > 1 {
-                Button { openMenu(.playlist) } label: {
-                    Image(systemName: "list.bullet")
-                        .frame(width: 52, height: 44).contentShape(Rectangle())
-                }
-                .accessibilityLabel("播放列表")
+            Button { openMenu(.playlist) } label: {
+                Image(systemName: "list.bullet")
+                    .frame(width: 52, height: 44).contentShape(Rectangle())
             }
+            .accessibilityLabel("播放列表")
             Button { openMenu(.captions) } label: {
                 Image(systemName: subtitles.isEnabled ? "captions.bubble.fill" : "captions.bubble")
                     .frame(width: 52, height: 44).contentShape(Rectangle())
             }
             .accessibilityLabel("字幕")
             .accessibilityValue(subtitles.isEnabled ? "开启" : "关闭")
-            Button { openMenu(.speed) } label: {
-                Text(rateText(session.rate)).monospacedDigit()
-                    .font(.system(size: 16, weight: .medium))
-                    .frame(width: 58, height: 44).contentShape(Rectangle())
-            }
-            .accessibilityLabel("播放速度 " + rateText(session.rate))
             Button { session.rotate(); showControls() } label: {
                 Image(systemName: "rotate.right")
                     .frame(width: 52, height: 44).contentShape(Rectangle())
@@ -466,6 +459,7 @@ struct PlayerScreen: View {
                 }
             }
             .scrollBounceBehavior(.basedOnSize)
+            .id(page)
         }
     }
 
@@ -542,8 +536,18 @@ struct PlayerScreen: View {
     }
 
     private var speedPanel: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("播放速度").font(.headline)
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 0) {
+                Button { openMenu(.options) } label: {
+                    Image(systemName: "chevron.left")
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .buttonStyle(GlassPress())
+                .panelControl()
+                .accessibilityLabel("返回更多设置")
+                Text("播放速度").font(.headline)
+            }
+            .padding(.leading, -12)
             Grid(horizontalSpacing: 8, verticalSpacing: 8) {
                 ForEach([[0.5, 0.75, 1.0], [1.25, 1.5, 1.75], [2.0, 2.5, 3.0]], id: \.self) { group in
                     GridRow {
@@ -567,7 +571,8 @@ struct PlayerScreen: View {
                 }
             }
         }
-        .padding(.vertical, 18)
+        .padding(.top, 6)
+        .padding(.bottom, 18)
         .frame(maxWidth: .infinity)
     }
 
@@ -590,9 +595,17 @@ struct PlayerScreen: View {
                 .accessibilityAddTraits(mode == choice ? .isSelected : [])
             }
             Divider()
-            Toggle(isOn: $ambient) { Label("氛围模式", systemImage: "light.max") }
-                .frame(minHeight: 52)
-                .panelControl()
+            Button { openMenu(.speed) } label: {
+                HStack {
+                    Label("播放速度", systemImage: "speedometer")
+                    Spacer()
+                    Text(rateText(session.rate)).monospacedDigit().foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                }.frame(minHeight: 52).contentShape(Rectangle())
+            }
+            .buttonStyle(PanelRowPress())
+            .accessibilityLabel("播放速度")
+            .accessibilityValue(rateText(session.rate))
             Divider()
             Button { openMenu(.info) } label: {
                 HStack {
