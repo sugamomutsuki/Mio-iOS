@@ -37,6 +37,19 @@ struct SeekChecks {
 
     static func main() {
         checkEndModes()
+        for speed in [0.5, 1.0, 2.0, 3.0] {
+            var p = PlaybackProgress()
+            var writes = 0
+            for tick in 0..<(60 * 16) {
+                let elapsed = Double(tick) / 16
+                p.confirm(elapsed * speed)
+                if p.checkpoint(periodic: true, now: elapsed) != nil { writes += 1 }
+            }
+            precondition(writes == 4)
+            precondition(p.checkpoint(now: 60) == p.confirmed)
+            precondition(p.checkpoint(now: 60) == nil)
+        }
+        print("PASS • Speed-independent checkpoint coalescing and immediate final save")
         var progress = PlaybackProgress()
         let resume = PlaybackProgress.Seek(seconds: 30, kind: .automatic)
         precondition(progress.resolve(resume, completed: true) == .success)

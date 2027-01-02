@@ -6,6 +6,7 @@ private struct SubtitlePreference: Codable {
     var secondary: String?
     var delay: Double
     var customized: [String]? = nil
+    var positioned: [String]? = nil
 }
 
 struct SubtitleStyle: Equatable, Codable, Sendable {
@@ -18,10 +19,8 @@ struct SubtitleStyle: Equatable, Codable, Sendable {
     var lift = 0.06
     var includeInPNG = false
 
-    var usesDefaultAppearance: Bool {
-        var appearance = self
-        appearance.includeInPNG = false
-        return appearance == SubtitleStyle()
+    func sameTypography(as other: SubtitleStyle) -> Bool {
+        ink == other.ink && outline == other.outline && size == other.size
     }
 }
 
@@ -63,15 +62,22 @@ private extension SubtitleFiles {
         return true
     }
 
-    static func discover(_ movie: Movie, key: String) async -> [File] {
-        let stem = movie.name.lowercased()
+    static func restoreImports(_ movie: Movie, key: String) async {
         // Only history entries verified against this file's size and timestamp qualify.
         // Preserve the most recent selection and merge copies from all verified mounts.
-        for id in movie.migratableSubtitleIDs {
-            if Task.isCancelled { return [] }
-            do { try migrate(from: digest(id), to: key) }
-            catch { break } // Leave the old data intact for another attempt.
+        for oldKey in migrationKeys(for: movie) where oldKey != key {
+            if Task.isCancelled { return }
+            do { try migrate(from: oldKey, to: key) }
+            catch { return } // Leave the old data intact for another attempt.
         }
+        if UserDefaults.standard.data(forKey: "subtitle.movie." + key) != nil ||
+            FileManager.default.fileExists(atPath: folder(key).path) {
+            rememberLocation(for: movie)
+        }
+    }
+
+    static func discover(_ movie: Movie, key: String) async -> [File] {
+        let stem = movie.name.lowercased()
         func list(_ directory: URL, imported: Bool) -> [File] {
             var result: [File] = []
             NSFileCoordinator().coordinate(readingItemAt: directory, options: .withoutChanges, error: nil) { url in
@@ -84,6 +90,7 @@ private extension SubtitleFiles {
                     return file.deletingPathExtension().lastPathComponent.lowercased()
                 })
                 for file in files where formats.contains(file.pathExtension.lowercased()) {
+                    guard !Task.isCancelled else { return }
                     let candidate = File(url: file, imported: imported)
                     let base = candidate.base.lowercased()
                     guard imported || matches(base, stem: stem, titles: titles) else { continue }
@@ -96,6 +103,7 @@ private extension SubtitleFiles {
             return result
         }
         let siblings = list(movie.url.deletingLastPathComponent(), imported: false)
+        guard !Task.isCancelled else { return [] }
         let local = folder(key)
         let prior = FileManager.default.fileExists(atPath: local.path) ? list(local, imported: true) : []
         let ordered = siblings.sorted {
@@ -158,6 +166,8 @@ private extension SubtitleFiles {
             var value = try JSONDecoder().decode(SubtitlePreference.self, from: data)
             value.primary = renamed[value.primary] ?? value.primary
             value.secondary = value.secondary.map { renamed[$0] ?? $0 }
+            value.customized = value.customized?.map { renamed[$0] ?? $0 }
+            value.positioned = value.positioned?.map { renamed[$0] ?? $0 }
             defaults.set(try JSONEncoder().encode(value), forKey: preference)
         }
         // Retire the path-only data only after the new copies and preference are in place.
@@ -268,6 +278,7 @@ final class SubtitleController: ObservableObject {
     @Published private(set) var primary = ""
     @Published private(set) var secondary: String?
     @Published private(set) var loading = false
+    @Published private(set) var discovering = false
     @Published var errorText: String?
     @Published var isPickingFile = false
     @Published var delay = 0.0 {
@@ -283,14 +294,18 @@ final class SubtitleController: ObservableObject {
     }() {
         didSet {
             UserDefaults.standard.set(try? JSONEncoder().encode(style), forKey: "subtitle.style")
-            // Moving an appearance control is an explicit choice to restyle this track.
-            // A saved SRT style, adjusting delay, or enabling PNG must never flatten ASS.
-            var previous = oldValue
-            previous.includeInPNG = style.includeInPNG
-            guard previous != style else { return }
+            // A position change must not opt either track into font overrides.
+            let typographyChanged = !style.sameTypography(as: oldValue)
+            guard typographyChanged || style.lift != oldValue.lift else { return }
             for track in tracks where track.isStyled && (track.id == primary || track.id == secondary) {
-                if style.usesDefaultAppearance { customized.remove(track.id) }
-                else { customized.insert(track.id) }
+                if typographyChanged {
+                    if style.sameTypography(as: SubtitleStyle()) { customized.remove(track.id) }
+                    else { customized.insert(track.id) }
+                }
+                if track.id == primary, style.lift != oldValue.lift {
+                    if style.lift == SubtitleStyle().lift { positioned.remove(track.id) }
+                    else { positioned.insert(track.id) }
+                }
             }
             applyAppearance()
             if !loading { save() }
@@ -301,8 +316,11 @@ final class SubtitleController: ObservableObject {
     private var movie: Movie?
     private var key = ""
     private var task: Task<Void, Never>?
+    private var discovery: Task<Void, Never>?
+    private var automaticChoice = false
     private var mounted: [String: (sid: String, input: SubtitleInput)] = [:]
     private var customized = Set<String>()
+    private var positioned = Set<String>()
     private var clearance = 0.0
     private var lastSettings: [String: String] = [:]
     var isEnabled: Bool { !primary.isEmpty }
@@ -316,25 +334,52 @@ final class SubtitleController: ObservableObject {
         let key = self.key
         loading = true
         delay = 0
-        task = Task { [weak self, weak player] in
+        automaticChoice = true
+        discovery = Task { [weak self, weak player] in
             guard let player, !Task.isCancelled else { return }
-            async let files = SubtitleFiles.discover(movie, key: key)
+            async let imports: Void = SubtitleFiles.restoreImports(movie, key: key)
             let native = await Self.embeddedTracks(player)
-            let siblings = await files.map { Track($0, movie: movie) }
+            await imports
             guard let self, !Task.isCancelled, self.player === player, self.key == key else { return }
-            self.tracks = siblings + native
             let stored = UserDefaults.standard.data(forKey: self.preferenceKey)
                 .flatMap { try? JSONDecoder().decode(SubtitlePreference.self, from: $0) }
-            let best = siblings.first ?? native.first(where: { $0.isDefault }) ?? native.first
-            let primary: String
-            if let choice = stored?.primary, choice.isEmpty || self.tracks.contains(where: { $0.id == choice }) {
-                primary = choice
-            } else {
-                primary = best?.id ?? ""
-            }
+            self.tracks = native
             self.delay = stored?.delay ?? 0
-            self.customized = self.style.usesDefaultAppearance ? [] : Set(stored?.customized ?? [])
-            self.select(primary, second: stored?.secondary, remember: false)
+            let prior = stored?.customized ?? []
+            self.customized = self.style.sameTypography(as: SubtitleStyle()) ? [] : Set(prior)
+            self.positioned = self.style.lift == SubtitleStyle().lift ? [] : Set(stored?.positioned ?? prior)
+
+            // Use an available native track while File Provider enumerates the folder.
+            // Honour an explicit off selection even during the first frame.
+            let preferred = native.first(where: { $0.isDefault }) ?? native.first
+            let initial = native.first { $0.id == stored?.primary } ?? (stored == nil ? preferred : nil)
+            let second = native.first { initial != nil && $0.id == stored?.secondary && $0.id != initial?.id }
+            self.primary = initial?.id ?? ""
+            self.secondary = second?.id
+            self.applyDelay()
+            self.applyAppearance()
+            player.set("sid", initial?.nativeID ?? "no")
+            player.set("secondary-sid", second?.nativeID ?? "no")
+            self.discovering = true
+            self.loading = false
+
+            let siblings = await SubtitleFiles.discover(movie, key: key).map { Track($0, movie: movie) }
+            guard !Task.isCancelled, self.player === player, self.key == key else { return }
+            self.discovering = false
+            let known = Set(self.tracks.map(\.id))
+            self.tracks.insert(contentsOf: siblings.filter { !known.contains($0.id) }, at: 0)
+            // A user selection made during the scan always wins.
+            guard self.automaticChoice, stored?.primary != "" else { return }
+            var candidates = siblings
+            if let preferred { candidates.append(preferred) }
+            if let saved = self.tracks.first(where: { $0.id == stored?.primary }) {
+                candidates.removeAll { $0.id == saved.id }
+                candidates.insert(saved, at: 0)
+            }
+            guard let first = candidates.first else { return }
+            if first.id == self.primary, self.secondary == stored?.secondary { return }
+            self.select(first.id, second: stored?.secondary, remember: false, prepared: nil,
+                        alternatives: candidates.dropFirst())
         }
     }
 
@@ -348,6 +393,9 @@ final class SubtitleController: ObservableObject {
     }
 
     func detach() {
+        discovery?.cancel()
+        discovery = nil
+        discovering = false
         task?.cancel()
         task = nil
         player?.set("secondary-sid", "no")
@@ -360,6 +408,7 @@ final class SubtitleController: ObservableObject {
         secondary = nil
         mounted.removeAll()
         customized.removeAll()
+        positioned.removeAll()
         lastSettings.removeAll()
         loading = false
         errorText = nil
@@ -368,6 +417,7 @@ final class SubtitleController: ObservableObject {
 
     func importFile(_ file: URL) {
         guard let movie else { return }
+        automaticChoice = false
         let key = self.key
         task?.cancel()
         loading = true
@@ -378,7 +428,7 @@ final class SubtitleController: ObservableObject {
                 guard !Task.isCancelled, let self, self.key == key else { return }
                 self.tracks.removeAll { $0.id == imported.id }
                 self.tracks.append(Track(imported, movie: movie))
-                self.select(imported.id, prepared: input)
+                self.select(imported.id, second: self.secondary, prepared: input)
             } catch {
                 guard !Task.isCancelled, let self, self.key == key else { return }
                 self.loading = false
@@ -399,16 +449,23 @@ final class SubtitleController: ObservableObject {
         errorText = nil
         tracks.removeAll { $0.id == track.id }
         customized.remove(track.id)
+        positioned.remove(track.id)
         if primary == track.id { select(secondary ?? "") }
-        else if secondary == track.id { select(primary) }
+        else if secondary == track.id { select(primary, second: nil) }
         else { save() }
     }
 
-    func select(_ id: String, second: String? = nil, remember: Bool = true) {
-        select(id, second: second, remember: remember, prepared: nil)
+    func select(_ id: String) {
+        select(id, second: secondary)
     }
 
-    private func select(_ id: String, second: String? = nil, remember: Bool = true, prepared: SubtitleInput?) {
+    func select(_ id: String, second: String?) {
+        automaticChoice = false
+        select(id, second: second, prepared: nil)
+    }
+
+    private func select(_ id: String, second: String?, remember: Bool = true, prepared: SubtitleInput?,
+                        alternatives: ArraySlice<Track> = []) {
         task?.cancel()
         guard let player else { return }
         errorText = nil
@@ -416,7 +473,8 @@ final class SubtitleController: ObservableObject {
         let other = tracks.first { $0.id == second && $0.id != id && first != nil }
         let selected = [first, other].compactMap { $0 }
         player.set("secondary-sid", "no")
-        if primary != id || !remember { player.set("sid", "no") }
+        // Leave the provisional native track on screen until its replacement is ready.
+        if first == nil || (remember && primary != id) { player.set("sid", "no") }
         primary = first?.id ?? ""
         secondary = other?.id
         // Only the selected tracks may retain a demuxer and temporary file.
@@ -440,6 +498,11 @@ final class SubtitleController: ObservableObject {
                     player.set(track.id == first.id ? "sid" : "secondary-sid", sid)
                 } catch {
                     guard !Task.isCancelled, self.player === player else { return }
+                    if track.id == first.id, let next = alternatives.first {
+                        self.select(next.id, second: second, remember: false, prepared: nil,
+                                    alternatives: alternatives.dropFirst())
+                        return
+                    }
                     self.errorText = error.localizedDescription
                     if track.id == self.primary { self.primary = "" }
                     self.secondary = nil
@@ -478,6 +541,7 @@ final class SubtitleController: ObservableObject {
 
     func resetPreferences() {
         customized.removeAll()
+        positioned.removeAll()
         style = SubtitleStyle()
         delay = 0
         applyAppearance()
@@ -506,7 +570,8 @@ final class SubtitleController: ObservableObject {
     }
 
     private func applyAppearance() {
-        set("sub-ass-override", customized.contains(primary) ? "force" : "no")
+        let placement = positioned.contains(primary) ? "yes" : "no"
+        set("sub-ass-override", customized.contains(primary) ? "force" : placement)
         // A second unpositioned ASS track would overlap dialogue at the bottom.
         // Allow mpv's top placement while preserving embedded styles and signs.
         set("secondary-sub-ass-override", customized.contains(secondary ?? "") ? "force" : "yes")
@@ -526,9 +591,13 @@ final class SubtitleController: ObservableObject {
     }
 
     private func save() {
-        guard movie != nil else { return }
+        guard let movie else { return }
+        // An absent external track during discovery is not a request to turn it off.
+        if discovering && automaticChoice && primary.isEmpty { return }
+        automaticChoice = false
         let value = SubtitlePreference(primary: primary, secondary: secondary, delay: delay,
-                                       customized: customized.sorted())
+                                       customized: customized.sorted(), positioned: positioned.sorted())
         UserDefaults.standard.set(try? JSONEncoder().encode(value), forKey: preferenceKey)
+        SubtitleFiles.rememberLocation(for: movie)
     }
 }

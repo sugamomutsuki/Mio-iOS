@@ -35,6 +35,15 @@ struct SubtitleChecks {
         let legacy = Data("1\n00:00:00,000 --> 00:00:01,000\n".utf8) + Data([0xc4, 0xe3, 0xba, 0xc3])
         let decoded = try SubtitleScript.prepare(legacy, extension: "SRT")
         precondition(String(decoding: decoded, as: UTF8.self).hasSuffix("你好"))
+        let legacySamples: [([UInt8], String)] = [
+            ([0xc1, 0x63, 0xc5, 0xe9, 0xa4, 0xa4, 0xa4, 0xe5], "繁體中文"),
+            ([0x82, 0xb1, 0x82, 0xf1, 0x82, 0xc9, 0x82, 0xbf, 0x82, 0xcd], "こんにちは")
+        ]
+        for (bytes, text) in legacySamples {
+            let line = Data("1\n00:00:00,000 --> 00:00:01,000\n".utf8) + Data(bytes)
+            let result = try SubtitleScript.prepare(line, extension: "srt")
+            precondition(String(decoding: result, as: UTF8.self).hasSuffix(text))
+        }
         for ext in ["vtt", "srt"] {
             let output = try SubtitleScript.prepare(Data(sample.utf8), extension: ext)
             precondition(output == Data(sample.utf8))
@@ -80,7 +89,11 @@ final class MPVPlayer {
     private(set) var lastScript: Data?
     private(set) var lastFile: URL?
 
-    func set(_ name: String, _ value: String) { settings[name] = value }
+    private(set) var selections: [String] = []
+    func set(_ name: String, _ value: String) {
+        settings[name] = value
+        if name == "sid" { selections.append(value) }
+    }
     func command(_ args: [String]) {
         precondition(args.count == 2 && args[0] == "sub-remove")
         entries.removeAll { $0["external"] == "yes" && $0["id"] == args[1] }
@@ -123,13 +136,15 @@ private extension SubtitleChecks {
         defer {
             controller.detach()
             defaults.removeObject(forKey: key)
+            defaults.removeObject(forKey: SubtitleFiles.locationKey(movie, id: movie.id))
             defaults.set(oldStyle, forKey: "subtitle.style")
             try? files.removeItem(at: root)
+            try? files.removeItem(at: SubtitleFiles.folder(SubtitleFiles.key(for: movie)))
         }
 
         @MainActor func waitForLoad() async throws {
             for _ in 0..<500 {
-                if !controller.loading {
+                if !controller.loading && !controller.discovering {
                     precondition(controller.errorText == nil, controller.errorText ?? "Subtitle error")
                     return
                 }
@@ -182,21 +197,62 @@ private extension SubtitleChecks {
         let sub = root.appendingPathComponent("Film.chs&jpn.ass")
         try Data(script.utf8).write(to: sub)
         try Data(script.utf8).write(to: root.appendingPathComponent("Film.2.ass"))
+        let before = player.selections.count
         controller.attach(to: player, movie: movie)
         try await waitForLoad()
         precondition(controller.tracks.count == 3 && player.settings["sid"] == "20")
+        precondition(player.selections.dropFirst(before).filter { $0 != "no" } == ["7", "20"])
         precondition(player.lastScript == Data(script.utf8) && player.settings["sub-ass-override"] == "no")
         controller.style.includeInPNG.toggle()
+        precondition(player.settings["sub-ass-override"] == "no")
+        controller.style.lift = 0.24
+        precondition(player.settings["sub-ass-override"] == "yes")
+        controller.style.lift = 0.06
         precondition(player.settings["sub-ass-override"] == "no")
         controller.style.size = 1.35
         precondition(player.settings["sub-ass-override"] == "force")
         controller.resetPreferences()
         precondition(player.settings["sub-ass-override"] == "no")
+        controller.select(controller.primary, second: other?.id)
+        try await waitForLoad()
+        controller.select("track/7/chs")
+        try await waitForLoad()
+        precondition(player.settings["sid"] == "7" && player.settings["secondary-sid"] == "3")
+        controller.importFile(sub)
+        try await waitForLoad()
+        precondition(controller.primary.hasPrefix("import/") && player.settings["secondary-sid"] == "3")
         controller.select("")
+        let off = player.selections.count
         controller.attach(to: player, movie: movie)
         try await waitForLoad()
         precondition(!controller.isEnabled && player.settings["sid"] == "no")
+        precondition(player.selections.dropFirst(off).allSatisfy { $0 == "no" })
         precondition(player.lastFile.map { !files.fileExists(atPath: $0.path) } == true)
+        defaults.removeObject(forKey: key)
+        try files.removeItem(at: SubtitleFiles.folder(SubtitleFiles.key(for: movie)))
+        try Data().write(to: sub)
+        controller.attach(to: player, movie: movie)
+        try await waitForLoad()
+        precondition(controller.primary == "track/7/chs" && player.settings["sid"] == "7")
+        print("PASS • Native startup, automatic subtitle fallback, dual tracks and ASS positioning")
+
+        let previous = Movie(id: movie.id, url: movie.url, size: movie.size, modified: movie.modified,
+                             rootID: id, parentID: id, storageID: "previous/" + id)
+        let previousKey = SubtitleFiles.key(for: previous)
+        let previousFolder = SubtitleFiles.folder(previousKey)
+        defer {
+            defaults.removeObject(forKey: "subtitle.movie." + previousKey)
+            try? files.removeItem(at: previousFolder)
+        }
+        try files.createDirectory(at: previousFolder, withIntermediateDirectories: true)
+        try Data("1\n00:00:00,000 --> 00:00:02,000\nHello".utf8).write(to: previousFolder.appendingPathComponent("Saved.srt"))
+        defaults.set(Data(#"{"primary":"import/Saved.srt","delay":0.9}"#.utf8), forKey: "subtitle.movie." + previousKey)
+        SubtitleFiles.rememberLocation(for: previous)
+        controller.attach(to: player, movie: movie)
+        try await waitForLoad()
+        precondition(controller.primary == "import/Saved.srt" && controller.delay == 0.9)
+        precondition(defaults.string(forKey: SubtitleFiles.locationKey(movie, id: movie.id)) == SubtitleFiles.key(for: movie))
+        print("PASS • A renamed mount preserves imported subtitle selection and delay")
         print("Verified MPV subtitle track routing, external files, font folder, style reset and preferences")
     }
 }

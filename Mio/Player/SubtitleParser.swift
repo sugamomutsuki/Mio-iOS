@@ -93,6 +93,44 @@ enum SubtitleScript {
         }
         if let text = String(data: data, encoding: .utf8) { return text }
         let gb = CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)
-        return String(data: data, encoding: String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(gb)))
+        let big5 = CFStringConvertIANACharSetNameToEncoding("Big5" as CFString)
+        // Most Big5 and Shift-JIS byte sequences also decode as GB18030. Prefer
+        // a strict, readable decode and retain GB18030 when evidence is tied.
+        let encodings = [gb, big5].map {
+            String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding($0))
+        } + [.shiftJIS]
+        var best: String?
+        var score = Int.min
+        for encoding in encodings {
+            guard let decoded = String(data: data, encoding: encoding) else { continue }
+            let candidate = readability(decoded, japanese: encoding == .shiftJIS)
+            if candidate > score {
+                best = decoded
+                score = candidate
+            }
+        }
+        return best
+    }
+
+    // Ignore ASCII timing, drawing commands and style names. Score only a
+    // bounded sample of dialogue. Half-width kana alone can be misread GB text.
+    private static let frequent = Set((
+        "的了我你他她它們们是不在有這这那來来要就也會会到說说和都好看去還还對对嗎吗吧啊呢麼么什沒没" +
+        "如能為为很想知道可讓让給给一二三個个大人時时候後后再見见世界愛爱早安日月本語语文中簡简繁體体字幕測测試试，。！？、…「」"
+    ).unicodeScalars)
+
+    private static func readability(_ text: String, japanese: Bool) -> Int {
+        var result = 0, count = 0
+        for scalar in text.unicodeScalars where !scalar.isASCII {
+            switch scalar.value {
+            case 0xFFFD, 0x80...0x9F, 0xE000...0xF8FF: result -= 8
+            case 0xFF61...0xFF9F: result -= 2
+            case 0x3041...0x30FF where japanese: result += 3
+            default: if frequent.contains(scalar) { result += 3 }
+            }
+            count += 1
+            if count == 4096 { break }
+        }
+        return result
     }
 }

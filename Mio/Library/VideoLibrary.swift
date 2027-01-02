@@ -14,6 +14,7 @@ struct Movie: Identifiable, Hashable, Sendable {
     // the underlying path independently of which overlapping mount supplied it.
     let storageID: String
     var migratableSubtitleIDs: [String]
+    var subtitleAliases: [String] = []
     var name: String { url.deletingPathExtension().lastPathComponent }
 
     init(id: String, url: URL, size: Int64, modified: Date, rootID: String, parentID: String,
@@ -112,7 +113,7 @@ private final class FolderAccess: @unchecked Sendable {
     }
 }
 
-private struct LibraryIndex: Sendable {
+struct LibraryIndex: Sendable {
     var folders: [String: LibraryFolder] = [:]
     var movies: [String: Movie] = [:]
     var skipped = false
@@ -121,6 +122,18 @@ private struct LibraryIndex: Sendable {
     var uniqueMovies: [Movie] {
         if aliases.isEmpty { return Array(movies.values) }
         return aliases.values.compactMap { ids in ids.min().flatMap { movies[$0] } }
+    }
+
+    // A provider may take seconds to rescan. Drop this root immediately and
+    // keep the other navigation IDs for any overlapping mounts.
+    mutating func removeRoot(_ id: String) {
+        let prefix = id + "/"
+        folders = folders.filter { $0.key != id && !$0.key.hasPrefix(prefix) }
+        movies = movies.filter { $0.value.rootID != id }
+        aliases = aliases.compactMapValues { ids in
+            let retained = ids.filter { !$0.hasPrefix(prefix) }
+            return retained.isEmpty ? nil : retained
+        }
     }
 
     static func readDocuments() throws -> LibraryIndex {
@@ -133,7 +146,7 @@ private struct LibraryIndex: Sendable {
         return index
     }
 
-    static func read(_ roots: [String: FolderAccess]) throws -> LibraryIndex {
+    fileprivate static func read(_ roots: [String: FolderAccess]) throws -> LibraryIndex {
         var index = LibraryIndex()
         for (id, access) in roots {
             try Task.checkCancellation()
@@ -406,6 +419,7 @@ final class VideoLibrary: ObservableObject {
                 let root = SavedRoot(id: id ?? UUID().uuidString, title: url.lastPathComponent,
                                      bookmark: try access.bookmark())
                 if let id, let i = saved.firstIndex(where: { $0.id == id }) {
+                    index.removeRoot(id)
                     saved[i] = root
                 } else {
                     saved.append(root)
@@ -422,6 +436,7 @@ final class VideoLibrary: ObservableObject {
 
     func remove(_ id: String) {
         guard saved.contains(where: { $0.id == id }) else { return }
+        index.removeRoot(id)
         grants.removeValue(forKey: id)
         saved.removeAll { $0.id == id }
         history = history.filter { !$0.key.hasPrefix(id + "/") }
@@ -450,6 +465,9 @@ final class VideoLibrary: ObservableObject {
                 return (id, item)
             }.sorted { $0.1.date > $1.1.date }
             guard var latest = candidates.first?.1 else { continue }
+            for (id, item) in candidates {
+                if let movie = index.movies[id] { preserveSubtitleLocation(movie, previous: item) }
+            }
             latest.sharedPath = index.movies[ids[0]]?.storageID
             var seen = Set<String>()
             latest.legacySubtitleIDs = candidates.flatMap { $0.1.legacySubtitleIDs ?? [$0.0] }
@@ -476,10 +494,30 @@ final class VideoLibrary: ObservableObject {
 
     func subtitleSource(for movie: Movie) -> Movie {
         var result = movie
+        if let ids = index.aliases[movie.storageID], ids.count > 1 {
+            result.subtitleAliases = ids.filter { $0 != movie.id }
+        }
         if let previous = entry(movie) {
+            preserveSubtitleLocation(movie, previous: previous)
             result.migratableSubtitleIDs = previous.legacySubtitleIDs ?? [movie.id]
         }
         return result
+    }
+
+    // A pre-upgrade history entry is the only record of the old absolute path
+    // hash. Save it before recording new progress can replace it. entry(_:)
+    // verified the relative path under the same mount, size and modification
+    // time. Never move another still-mounted movie's subtitle collection.
+    private func preserveSubtitleLocation(_ movie: Movie, previous: PlaybackEntry) {
+        guard let old = previous.sharedPath, old != movie.storageID,
+              old.hasPrefix("external/") else { return }
+        if index.aliases[old] != nil {
+            // This mount now points at a different file. Replace any pointer
+            // here without touching the old file's preference or copies.
+            SubtitleFiles.rememberLocation(for: movie)
+            return
+        }
+        SubtitleFiles.rememberPreviousLocation(old, for: movie)
     }
 
     func entry(_ movie: Movie) -> PlaybackEntry? {

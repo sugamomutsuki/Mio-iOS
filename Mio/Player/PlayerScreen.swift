@@ -202,12 +202,16 @@ struct PlayerScreen: View {
             VStack(spacing: 0) {
                 topRow.revealed(chrome, reduce: reduced)
                 Spacer(minLength: 0)
-                if session.ready {
+                if session.ready || session.errorText != nil {
                     actionRow.revealed(chrome, reduce: reduced)
                         .padding(.bottom, wide ? 12 : 13)
+                }
+                if session.ready {
                     TimelineBar(session: session, haptics: haptics, onInteraction: showControls)
                         .revealed(showBar, reduce: reduced)
                         .allowsHitTesting(swipe == nil)
+                } else if session.errorText != nil {
+                    Color.clear.frame(height: 44).allowsHitTesting(false)
                 }
             }
             .padding(.horizontal, side)
@@ -386,17 +390,20 @@ struct PlayerScreen: View {
             }
             .accessibilityLabel("字幕")
             .accessibilityValue(subtitles.isEnabled ? "开启" : "关闭")
+            .disabled(!session.ready)
             Button { session.rotate(); showControls() } label: {
                 Image(systemName: "rotate.right")
                     .frame(width: 52, height: 44).contentShape(Rectangle())
             }
             .accessibilityLabel(session.landscape ? "切换竖屏" : "切换横屏")
+            .disabled(!session.ready)
             Button { openMenu(.options) } label: {
                 Image(systemName: "ellipsis")
                     .fontWeight(.bold)
                     .frame(width: 48, height: 44).contentShape(Rectangle())
             }
             .accessibilityLabel("更多设置")
+            .disabled(!session.ready)
         }
         .buttonStyle(GlassPress(round: false))
         .font(.system(size: 19, weight: .medium))
@@ -512,12 +519,13 @@ struct PlayerScreen: View {
 
     private func playlistRow(_ movie: Movie) -> some View {
         let current = movie.id == session.movie.id
+        let retry = current && session.errorText != nil
         return Button {
             if session.selectMovie(id: movie.id) { haptics.selection() }
             closeMenu()
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: "checkmark").fontWeight(.semibold)
+                Image(systemName: retry ? "arrow.clockwise" : "checkmark").fontWeight(.semibold)
                     .opacity(current ? 1 : 0).accessibilityHidden(true)
                 Text(movie.url.lastPathComponent)
                     .lineLimit(2)
@@ -530,9 +538,9 @@ struct PlayerScreen: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PanelRowPress())
-        .accessibilityLabel(movie.url.lastPathComponent)
+        .accessibilityLabel((retry ? "重试播放，" : "") + movie.url.lastPathComponent)
         .accessibilityAddTraits(current ? .isSelected : [])
-        .disabled(!session.ready)
+        .disabled(!session.canSelectMovie)
     }
 
     private var speedPanel: some View {

@@ -29,6 +29,8 @@ final class PlaybackSession: ObservableObject, Identifiable {
     @Published var message: String?
     private var rotationOverride: Bool?
     private var systemPlayback: SystemPlayback?
+    private var openingTime = 0.0
+    private var openingSeek = false
     private var observers: [NSObjectProtocol] = []
     private var loader: Task<Void, Never>?
     private var seekWorker: Task<Void, Never>?
@@ -87,6 +89,16 @@ final class PlaybackSession: ObservableObject, Identifiable {
         player.onFailure = { [weak self] message in self?.fail(message) }
         player.onClock = { [weak self] in self?.tick() }
         player.onBuffering = { [weak self] in self?.syncSystemPlayback() }
+        player.onWaitingForVideo = { [weak self] waiting in
+            guard let self, self.sessionActive, !self.ready, self.errorText == nil else { return }
+            // Time spent waiting for the screen to return is not a read timeout.
+            if waiting { self.loader?.cancel() } else { self.scheduleTimeout() }
+        }
+        player.onRestoredVideo = { [weak self] info in
+            guard let self, self.sessionActive, self.ready else { return }
+            // Do not run the initial seek, select subtitles or restart playback again.
+            self.updateVideo(info)
+        }
         // mpv deactivates our session when closing the old audio output. Its
         // notification may arrive even after the next movie becomes ready.
         observers.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: audio, queue: .main) { [weak self] note in
@@ -106,8 +118,10 @@ final class PlaybackSession: ObservableObject, Identifiable {
 
     /// Manual selection uses the same ordered folder snapshot as end-of-file
     /// playback. Checkpoint only confirmed progress before replacing the item.
+    var canSelectMovie: Bool { sessionActive && !scrubbing && (ready || errorText != nil) }
+
     func selectMovie(id: Movie.ID) -> Bool {
-        guard sessionActive, ready, !scrubbing, id != movie.id,
+        guard canSelectMovie, id != movie.id || errorText != nil,
               let next = queue.first(where: { $0.id == id }) else { return false }
         persist()
         open(next, via: .playlist)
@@ -134,24 +148,40 @@ final class PlaybackSession: ObservableObject, Identifiable {
         scrubbing = false
         playing = true
         let shouldResume = origin.allowResume && UserDefaults.standard.bool(forKey: MioKeys.resume)
-        let resume = shouldResume ? library.resumeTime(for: next) : 0
+        openingTime = shouldResume ? library.resumeTime(for: next) : 0
+        openingSeek = false
+        // Keep one system session. Invalidate the old running clock immediately,
+        // without guessing the next item's duration or repeating a file probe.
+        systemPlayback?.load(next, duration: nil)
+        syncSystemPlayback()
         player.onReady = { [weak self] metadata in
             guard let self, self.sessionActive, self.movie.id == next.id, self.errorText == nil else { return }
             self.loader?.cancel()
-            self.metadata = metadata
-            self.landscape = self.rotationOverride ?? Self.wantsLandscape(wide: metadata.isLandscape)
+            self.updateVideo(metadata)
             self.duration = metadata.duration
             self.ready = true
             if self.systemPlayback == nil { self.systemPlayback = SystemPlayback(self) }
             self.systemPlayback?.load(next, duration: self.duration)
             self.subtitles.attach(to: self.player, movie: self.library.subtitleSource(for: next))
-            if resume > 0 && resume < self.duration {
-                self.seek(resume, kind: .automatic)
+            if self.openingSeek || (self.openingTime > 0 && self.openingTime < self.duration) {
+                self.seek(self.openingTime, kind: self.openingSeek ? .manual : .automatic)
             } else {
                 self.applyRate()
             }
         }
         player.load(next.url)
+        scheduleTimeout()
+    }
+
+    private func updateVideo(_ info: MovieMetadata) {
+        metadata = info
+        if info.displayAspect != nil || info.width > 0 {
+            landscape = rotationOverride ?? Self.wantsLandscape(wide: info.isLandscape)
+        }
+    }
+
+    private func scheduleTimeout() {
+        loader?.cancel()
         loader = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(35)) } catch { return }
             guard let self, !self.ready, self.sessionActive, self.errorText == nil else { return }
@@ -160,7 +190,9 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     private func fail(_ text: String) {
+        loader?.cancel()
         persist()
+        subtitles.detach()
         ready = false
         systemPlayback = nil
         seekWorker?.cancel()
@@ -192,9 +224,14 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     private func syncSystemPlayback() {
-        guard sessionActive, ready, let systemPlayback, seekWorker == nil, !scrubbing else { return }
+        guard sessionActive, let systemPlayback, seekWorker == nil, !scrubbing else { return }
+        if !ready {
+            systemPlayback.update(elapsed: openingTime, rate: 0, defaultRate: Float(rate), buffering: playing)
+            return
+        }
         let moving = playing && player.isMoving
-        systemPlayback.update(elapsed: transportTime, rate: moving ? player.rate : 0, defaultRate: Float(rate))
+        systemPlayback.update(elapsed: transportTime, rate: moving ? player.rate : 0, defaultRate: Float(rate),
+                              buffering: playing && player.buffering)
         if moving {
             systemPlayback.activate(foreground: scenePhase == .active)
         } else {
@@ -205,6 +242,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
     private func applyRate() {
         defer { syncSystemPlayback() }
         guard sessionActive, !waitingForPresentation, ready, !scrubbing, seekWorker == nil, playing else { return }
+        guard !player.videoOnly || scenePhase != .background else { return }
         guard SystemPlayback.activateAudio(.sharedInstance()) else {
             pause()
             return
@@ -227,13 +265,14 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     func toggle() {
-        guard sessionActive, ready else { return }
+        guard sessionActive, errorText == nil else { return }
         if playing { pause() } else { play() }
     }
 
     func play() {
-        guard sessionActive, ready, !playing else { return }
+        guard sessionActive, errorText == nil, !playing else { return }
         playing = true
+        guard ready else { syncSystemPlayback(); return }
         if seekWorker == nil, !scrubbing, finished || transportTime >= duration {
             seek(0, kind: .automatic)
         } else {
@@ -263,7 +302,8 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     func skip(_ seconds: Double) {
-        guard sessionActive, ready, !scrubbing, seconds.isFinite else { return }
+        guard sessionActive, errorText == nil, !scrubbing, seconds.isFinite else { return }
+        guard ready else { seekFromSystem(to: openingTime + seconds); return }
         let start = transportTime
         let target = min(duration, max(0, start + seconds))
         guard target != start else { return }
@@ -271,7 +311,13 @@ final class PlaybackSession: ObservableObject, Identifiable {
     }
 
     func seekFromSystem(to seconds: Double) {
-        guard sessionActive, ready, !scrubbing, seconds.isFinite else { return }
+        guard sessionActive, errorText == nil, !scrubbing, seconds.isFinite else { return }
+        guard ready else {
+            openingTime = max(0, seconds)
+            openingSeek = true
+            syncSystemPlayback()
+            return
+        }
         let target = min(duration, max(0, seconds))
         guard target != transportTime else { return }
         seek(target, kind: .manual)
@@ -372,12 +418,20 @@ final class PlaybackSession: ObservableObject, Identifiable {
         if phase == .active {
             // Read the running clock without restarting a paused player or seeking.
             tick()
-            syncSystemPlayback()
+            if player.videoOnly, playing, player.rate == 0 {
+                applyRate()
+            } else { syncSystemPlayback() }
         } else {
             // System overlays can cancel touches without delivering their end events.
             finishScrubIfNeeded()
             hold(false)
-            if phase == .background { persist() }
+            if phase == .background {
+                if player.videoOnly {
+                    player.pause()
+                    syncSystemPlayback()
+                }
+                persist()
+            }
         }
     }
 

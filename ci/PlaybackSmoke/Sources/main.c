@@ -27,7 +27,9 @@ static void check(int status, const char *operation) {
 
 static int sized = 0;
 
-static void wait_for_frame(mpv_handle *ctx) {
+enum Opening { FOREGROUND, BACKGROUND_AUDIO, BACKGROUND_VIDEO_ONLY };
+
+static void wait_for_restart(mpv_handle *ctx, enum Opening opening) {
     int64_t deadline = mpv_get_time_us(ctx) + 10000000;
     while (mpv_get_time_us(ctx) < deadline) {
         mpv_event *e = mpv_wait_event(ctx, 0.2);
@@ -37,8 +39,17 @@ static void wait_for_frame(mpv_handle *ctx) {
             check(mpv_get_property(ctx, "track-list/0/demux-w", MPV_FORMAT_INT64, &w), "width before VO");
             check(mpv_get_property(ctx, "track-list/0/demux-h", MPV_FORMAT_INT64, &h), "height before VO");
             if (w != 320 || h != 180 || sized) fail("invalid preloaded dimensions");
+            if (opening == BACKGROUND_VIDEO_ONLY) {
+                char *count = mpv_get_property_string(ctx, "track-list/count");
+                if (!count || strcmp(count, "1")) fail("expected only the video track");
+                mpv_free(count);
+                // Simulate returning to the foreground with the preloaded hook
+                // still held. Allowing selection with vid=no would end the file.
+                check(mpv_set_property_string(ctx, "vid", "auto"), "restore video before selection");
+            }
             sized = 1;
             check(mpv_hook_continue(ctx, hook), "continue after sizing");
+            continue;
         }
         if (e->event_id == MPV_EVENT_PLAYBACK_RESTART) {
             if (!sized) fail("frame presented before sizing");
@@ -47,7 +58,7 @@ static void wait_for_frame(mpv_handle *ctx) {
         if (e->event_id == MPV_EVENT_END_FILE || e->event_id == MPV_EVENT_SHUTDOWN)
             fail("unexpected end of playback");
     }
-    fail("timeout waiting for a decoded frame");
+    fail("timeout waiting for playback restart");
 }
 
 static const mpv_node *field(const mpv_node *map, const char *key, mpv_format type) {
@@ -115,7 +126,7 @@ static int has_subtitles(const Marks *marks) {
 static void probe(mpv_handle *ctx, const char *seconds, double expected_x) {
     const char *seek[] = {"seek", seconds, "absolute+exact", NULL};
     check(mpv_command(ctx, seek), "seek");
-    wait_for_frame(ctx);
+    wait_for_restart(ctx, FOREGROUND);
     double pos;
     check(mpv_get_property(ctx, "time-pos", MPV_FORMAT_DOUBLE, &pos), "time-pos");
     if (!isfinite(pos) || fabs(pos - atof(seconds)) > 0.15) fail("incorrect seek time");
@@ -146,12 +157,45 @@ static int flag(mpv_handle *ctx, const char *key) {
     return value;
 }
 
-// Reuse the same player across A -> B -> A. Exercise mpv's real EOF pause,
+static void restore_video(mpv_handle *ctx) {
+    if (flag(ctx, "track-list/0/selected") || !flag(ctx, "track-list/1/selected"))
+        fail("expected audio-only playback in the background");
+    check(mpv_set_property_string(ctx, "vid", "auto"), "restore video in foreground");
+    // Reattaching a video track to running audio need not restart playback.
+    // Wait for real decoded parameters and a running clock, then verify pixels.
+    int64_t deadline = mpv_get_time_us(ctx) + 5000000;
+    int configured = 0;
+    double first = -1;
+    while (mpv_get_time_us(ctx) < deadline) {
+        mpv_event *e = mpv_wait_event(ctx, 0.05);
+        if (e->event_id == MPV_EVENT_END_FILE || e->event_id == MPV_EVENT_SHUTDOWN)
+            fail("unexpected end while restoring video");
+        if (e->event_id == MPV_EVENT_VIDEO_RECONFIG) configured = 1;
+        int64_t w = 0, h = 0;
+        double now = 0;
+        if (!configured ||
+            mpv_get_property(ctx, "video-params/w", MPV_FORMAT_INT64, &w) < 0 ||
+            mpv_get_property(ctx, "video-params/h", MPV_FORMAT_INT64, &h) < 0 ||
+            mpv_get_property(ctx, "time-pos", MPV_FORMAT_DOUBLE, &now) < 0 || !isfinite(now))
+            continue;
+        if (w != 320 || h != 180) fail("wrong dimensions after restoring video");
+        if (first < 0) first = now;
+        if (now - first < 0.25) continue;
+        if (!flag(ctx, "track-list/0/selected") || flag(ctx, "pause"))
+            fail("restored video did not keep playing");
+        screenshot(ctx, "video");
+        puts("Background handoff: audio advanced, video metadata and decoded pixels restored");
+        return;
+    }
+    fail("timeout restoring video after audio-only playback");
+}
+
+// Reuse the same player across handoffs. Exercise mpv's real EOF pause,
 // old output teardown, paused load and unpause, with no physical audio device.
-static void advance(mpv_handle *ctx, const char *next) {
+static void advance(mpv_handle *ctx, const char *next, enum Opening opening) {
     const char *seek[] = {"seek", "3.5", "absolute+exact", NULL};
     check(mpv_command(ctx, seek), "seek near end");
-    wait_for_frame(ctx);
+    wait_for_restart(ctx, FOREGROUND);
     check(mpv_set_property_string(ctx, "pause", "no"), "play to end");
     int64_t deadline = mpv_get_time_us(ctx) + 5000000;
     while (!flag(ctx, "eof-reached") || !flag(ctx, "pause")) {
@@ -166,13 +210,20 @@ static void advance(mpv_handle *ctx, const char *next) {
     }
     sized = 0;
     check(mpv_set_property_string(ctx, "pause", "yes"), "load paused");
+    check(mpv_set_property_string(ctx, "vid", opening == FOREGROUND ? "auto" : "no"), "set video policy");
     const char *load[] = {"loadfile", next, "replace", NULL};
     check(mpv_command(ctx, load), "open next file");
-    wait_for_frame(ctx);
+    wait_for_restart(ctx, opening);
     if (!flag(ctx, "pause") || !flag(ctx, "audio-exclusive")) fail("lost playback options");
-    char *ao = mpv_get_property_string(ctx, "current-ao");
-    if (!ao || strcmp(ao, "null")) fail("test audio output was not opened");
-    mpv_free(ao);
+    if (opening == BACKGROUND_VIDEO_ONLY) {
+        if (!flag(ctx, "track-list/0/selected")) fail("video-only file lost its track");
+        screenshot(ctx, "video");
+        puts("Video-only handoff: deferred selection yielded a decoded frame");
+    } else {
+        char *ao = mpv_get_property_string(ctx, "current-ao");
+        if (!ao || strcmp(ao, "null")) fail("test audio output was not opened");
+        mpv_free(ao);
+    }
     double start = 0, now = 0;
     check(mpv_get_property(ctx, "time-pos", MPV_FORMAT_DOUBLE, &start), "new start");
     if (!isfinite(start) || fabs(start) > 0.15) fail("expected start of new file");
@@ -185,10 +236,11 @@ static void advance(mpv_handle *ctx, const char *next) {
     } while (now - start < 0.25);
     if (!isfinite(now) || flag(ctx, "pause")) fail("new file paused unexpectedly");
     printf("Handoff: %.3f -> %.3f seconds, playing\n", start, now);
+    if (opening == BACKGROUND_AUDIO) restore_video(ctx);
 }
 
 int main(int argc, char **argv) {
-    if (argc != 5) fail("expected two MP4 paths, ASS and font directory");
+    if (argc != 6) fail("expected two AV clips, one video-only clip, ASS and font directory");
     alarm(45);
     mpv_handle *ctx = mpv_create();
     if (!ctx) fail("mpv_create failed");
@@ -210,7 +262,7 @@ int main(int argc, char **argv) {
     check(mpv_hook_add(ctx, 4, "on_preloaded", 0), "watch dimensions before video configuration");
     const char *load[] = {"loadfile", argv[1], "replace", NULL};
     check(mpv_command(ctx, load), "loadfile");
-    wait_for_frame(ctx);
+    wait_for_restart(ctx, FOREGROUND);
     // Mirror the iPhone runtime: add an external track after the first frame
     // and select its SID only after checking the path in the track list.
     const char *attach[] = {"sub-add", argv[2], "auto", "Mio", NULL};
@@ -229,8 +281,10 @@ int main(int argc, char **argv) {
     probe(ctx, "2.5", 238);
     probe(ctx, "3.5", -1);
     probe(ctx, "0.5", 78);
-    advance(ctx, argv[4]);
-    advance(ctx, argv[1]);
+    advance(ctx, argv[4], FOREGROUND);
+    advance(ctx, argv[1], FOREGROUND);
+    advance(ctx, argv[4], BACKGROUND_AUDIO);
+    advance(ctx, argv[5], BACKGROUND_VIDEO_ONLY);
     mpv_terminate_destroy(ctx);
     puts("PlaybackSmoke passed: decoded frame, styled text, CJK fallback, moving ASS drawing, end time, backward seek.");
     return EXIT_SUCCESS;

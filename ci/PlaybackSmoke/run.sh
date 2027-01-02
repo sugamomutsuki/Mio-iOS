@@ -14,6 +14,9 @@ trap 'rm -rf "$tmp"' EXIT
 #   -flags +bitexact -fflags +bitexact -movflags faststart probe.mp4
 /usr/bin/base64 -D -i probe.mp4.b64 -o "$tmp/probe.mp4"
 cp "$tmp/probe.mp4" "$tmp/second.mp4"
+# A video-only file exercises a different path from a silent AAC stream.
+# ffmpeg -i probe.mp4 -map 0:v:0 -c copy -fflags +bitexact -movflags faststart video-only.mp4
+/usr/bin/base64 -D -i video-only.mp4.b64 -o "$tmp/video-only.mp4"
 cp probe.ass Package.swift "$tmp/"
 cp -R Sources "$tmp/"
 cd "$tmp"
@@ -21,4 +24,4 @@ cd "$tmp"
 swift_lib="$(dirname "$(xcrun --find swiftc)")/../lib/swift/macosx"
 xcrun --sdk macosx swift build -c release --product PlaybackSmoke -Xlinker "-L$swift_lib"
 bin="$(xcrun --sdk macosx swift build -c release --show-bin-path)"
-"$bin/PlaybackSmoke" "$tmp/probe.mp4" "$tmp/probe.ass" "$fonts" "$tmp/second.mp4"
+"$bin/PlaybackSmoke" "$tmp/probe.mp4" "$tmp/probe.ass" "$fonts" "$tmp/second.mp4" "$tmp/video-only.mp4"

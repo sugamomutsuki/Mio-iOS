@@ -33,6 +33,7 @@ struct HistoryChecks {
         let initial = VideoLibrary(historyURL: url)
         precondition(!initial.hasHistory && initial.notice == nil && initial.subtitleInventory() == nil)
         try await checkImports(root: root, movie: a)
+        try await checkMounts(root: root)
         initial.record(a, position: 3, duration: 10, finished: false)
         initial.record(b, position: 1, duration: 10, finished: false)
         try await waitFor { saved()?.count == 2 }
@@ -88,6 +89,60 @@ struct HistoryChecks {
         let filesAfterRecovery = try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
         precondition(filesAfterRecovery.contains { (try? Data(contentsOf: $0)) == truncated })
         print("PASS • Playback history recovery, clear failure, retry and concurrent progress")
+    }
+
+    private static func checkMounts(root: URL) async throws {
+        let mount = UUID().uuidString
+        let other = UUID().uuidString
+        let stamp = Date(timeIntervalSinceReferenceDate: 1234.5)
+        func clip(_ rootID: String, _ folder: String, _ size: Int64 = 101) -> Movie {
+            let path = folder + "/Clip.mkv"
+            return Movie(id: rootID + "/Clip.mkv", url: root.appendingPathComponent(path),
+                         size: size, modified: stamp, rootID: rootID, parentID: rootID,
+                         storageID: "external/" + SubtitleFiles.digest(path))
+        }
+        let before = clip(mount, "Before"), renamed = clip(mount, "After")
+        let alias = clip(other, "Before")
+        let oldKey = SubtitleFiles.key(for: before)
+        let pointer = SubtitleFiles.locationKey(before, id: before.id)
+        defer { UserDefaults.standard.removeObject(forKey: pointer) }
+        let url = root.appendingPathComponent("mount-history.json")
+        let library = VideoLibrary(historyURL: url)
+        library.record(before, position: 8, duration: 20, finished: false)
+        let source = library.subtitleSource(for: renamed)
+        precondition(SubtitleFiles.migrationKeys(for: source) == [oldKey])
+        precondition(SubtitleFiles.migrationKeys(for: library.subtitleSource(for: clip(mount, "After", 102))).isEmpty)
+        precondition(SubtitleFiles.migrationKeys(for: library.subtitleSource(for: clip(other, "After"))).isEmpty)
+        // Recording the new path must not invalidate a pending subtitle transfer.
+        library.record(renamed, position: 10, duration: 20, finished: false)
+        let base = root.appendingPathComponent("MountCopies")
+        let directory = base.appendingPathComponent(oldKey)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("copy".utf8).write(to: directory.appendingPathComponent("test.srt"))
+        let copies = try await SubtitleFiles.unmatched(for: [library.subtitleSource(for: renamed)], in: base)
+        precondition(copies.isEmpty)
+        SubtitleFiles.rememberLocation(for: renamed)
+        precondition(SubtitleFiles.migrationKeys(for: renamed).isEmpty)
+        precondition(SubtitleFiles.migrationKeys(for: before) == [SubtitleFiles.key(for: renamed)])
+
+        var index = LibraryIndex()
+        index.folders[mount] = LibraryFolder(id: mount, name: "Before", modified: stamp)
+        let child = mount + "/Subfolder"
+        index.folders[child] = LibraryFolder(id: child, name: "Subfolder", modified: stamp)
+        index.movies = [before.id: before, alias.id: alias]
+        index.aliases[before.storageID] = [before.id, alias.id]
+        index.removeRoot(mount)
+        precondition(index.folders.isEmpty && index.movies[before.id] == nil)
+        precondition(index.uniqueMovies == [alias] && index.aliases[alias.storageID] == [alias.id])
+        index.removeRoot(other)
+        precondition(index.uniqueMovies.isEmpty && index.aliases.isEmpty)
+        try await waitFor {
+            guard let bytes = try? Data(contentsOf: url),
+                  let entries = try? JSONDecoder().decode([String: PlaybackEntry].self, from: bytes) else { return false }
+            return entries[renamed.id]?.position == 10
+        }
+        precondition(library.notice == nil)
+        print("PASS • Versioned subtitle remapping, pending copy protection and immediate unmount")
     }
 
     private static func checkImports(root: URL, movie: Movie) async throws {

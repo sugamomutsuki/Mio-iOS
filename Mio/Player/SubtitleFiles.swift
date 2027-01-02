@@ -9,10 +9,58 @@ enum SubtitleFiles {
     }
 
     static func key(for movie: Movie) -> String {
+        versionKey(movie, path: movie.storageID)
+    }
+
+    private static func versionKey(_ movie: Movie, path: String) -> String {
         // The same file can be reached through more than one mount. A replacement
         // at that path must not inherit the previous movie's tracks or delay.
         let stamp = movie.modified.timeIntervalSinceReferenceDate.bitPattern
-        return digest("v2\0\(movie.storageID)\0\(movie.size)\0\(stamp)")
+        return digest("v2\0\(path)\0\(movie.size)\0\(stamp)")
+    }
+
+    // Keep a revision-specific pointer keyed by mount UUID and relative path.
+    // It survives a folder rename, a cleared history, and imports made before
+    // the playback clock starts. No filename or external URL is stored.
+    static func locationKey(_ movie: Movie, id: String) -> String {
+        "subtitle.location." + versionKey(movie, path: id)
+    }
+
+    private static func hasRevision(_ movie: Movie) -> Bool {
+        movie.rootID != LibraryFolder.localID && movie.size > 0 && movie.modified != .distantPast
+    }
+
+    static func rememberPreviousLocation(_ path: String, for movie: Movie) {
+        guard hasRevision(movie) else { return }
+        let pointer = locationKey(movie, id: movie.id)
+        if UserDefaults.standard.string(forKey: pointer) == nil {
+            UserDefaults.standard.set(versionKey(movie, path: path), forKey: pointer)
+        }
+    }
+
+    static func rememberLocation(for movie: Movie) {
+        guard hasRevision(movie) else { return }
+        let current = key(for: movie)
+        for id in [movie.id] + movie.subtitleAliases {
+            let pointer = locationKey(movie, id: id)
+            if UserDefaults.standard.string(forKey: pointer) != current {
+                UserDefaults.standard.set(current, forKey: pointer)
+            }
+        }
+    }
+
+    static func migrationKeys(for movie: Movie) -> [String] {
+        var sources: [String] = []
+        if hasRevision(movie) {
+            let current = key(for: movie)
+            for id in [movie.id] + movie.subtitleAliases {
+                if let old = UserDefaults.standard.string(forKey: locationKey(movie, id: id)),
+                   old.count == 64, old.allSatisfy(\.isHexDigit), old != current, !sources.contains(old) {
+                    sources.append(old)
+                }
+            }
+        }
+        return sources + movie.migratableSubtitleIDs.map(digest)
     }
 
     static let root = URL.applicationSupportDirectory.appendingPathComponent("Subtitles", isDirectory: true)
@@ -55,7 +103,7 @@ enum SubtitleFiles {
             try Task.checkCancellation()
             remaining.remove(key(for: movie))
             remaining.remove(digest(movie.id))
-            for legacy in movie.migratableSubtitleIDs { remaining.remove(digest(legacy)) }
+            for key in migrationKeys(for: movie) { remaining.remove(key) }
         }
         var copies: [Copy] = []
         for key in remaining {

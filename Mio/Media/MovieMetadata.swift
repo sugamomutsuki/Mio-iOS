@@ -97,15 +97,23 @@ struct MovieMetadata: Sendable {
         ["mp4", "m4v", "mov", "3gp", "3g2"].contains(url.pathExtension.lowercased())
     }
 
-    /// on_preloaded runs after demux and before track selection. Prefer the
-    /// default movie track and ignore album art. No second open or decode.
-    static func preloadedAspect(_ handle: OpaquePointer) -> CGFloat? {
+    struct Tracks {
+        var videoIndex: Int?
+        var aspect: CGFloat?
+        var hasAudio = false
+        var videoOnly: Bool { videoIndex != nil && !hasAudio }
+    }
+
+    /// Keep the demuxed video even when background playback disables selection.
+    /// Scan past the default video to find audio streams later in the container.
+    static func preloadedTracks(_ handle: OpaquePointer) -> Tracks? {
         var node = mpv_node()
         guard mpv_get_property(handle, "track-list", MPV_FORMAT_NODE, &node) >= 0 else { return nil }
         defer { mpv_free_node_contents(&node) }
         guard node.format == MPV_FORMAT_NODE_ARRAY, let list = node.u.list?.pointee,
               let tracks = list.values else { return nil }
-        var first: CGFloat?
+        var result = Tracks()
+        var hasDefault = false
         for index in 0..<Int(list.num) {
             let track = tracks[index]
             guard track.format == MPV_FORMAT_NODE_MAP, let map = track.u.list?.pointee,
@@ -116,25 +124,29 @@ struct MovieMetadata: Sendable {
                 }
                 return nil
             }
-            guard let type = field("type", MPV_FORMAT_STRING)?.u.string, String(cString: type) == "video",
-                  field("albumart", MPV_FORMAT_FLAG)?.u.flag != 1 else { continue }
+            guard let raw = field("type", MPV_FORMAT_STRING)?.u.string else { continue }
+            let type = String(cString: raw)
+            if type == "audio" { result.hasAudio = true }
+            guard type == "video", field("albumart", MPV_FORMAT_FLAG)?.u.flag != 1 else { continue }
+            let preferred = field("default", MPV_FORMAT_FLAG)?.u.flag == 1
+            guard result.videoIndex == nil || (preferred && !hasDefault) else { continue }
+            result.videoIndex = index
+            hasDefault = preferred
             func integer(_ key: String) -> Int64 { field(key, MPV_FORMAT_INT64)?.u.int64 ?? 0 }
             let width = integer("demux-crop-w"), height = integer("demux-crop-h")
             let par = field("demux-par", MPV_FORMAT_DOUBLE)?.u.double_ ?? 1
-            guard let ratio = VideoGeometry.aspect(
+            result.aspect = VideoGeometry.aspect(
                 width: Double(width > 0 ? width : integer("demux-w")),
                 height: Double(height > 0 ? height : integer("demux-h")),
                 pixelAspect: par, rotation: Int(integer("demux-rotation"))
-            ) else { continue }
-            if field("default", MPV_FORMAT_FLAG)?.u.flag == 1 { return ratio }
-            if first == nil { first = ratio }
+            )
         }
-        return first
+        return result
     }
 
     /// Call on the handle's owning queue once the file is loaded or the
     /// video decoder is configured. A demuxed size may precede the first frame.
-    static func fromMPV(_ handle: OpaquePointer, url: URL) -> MovieMetadata {
+    static func fromMPV(_ handle: OpaquePointer, url: URL, tracks: Tracks? = nil) -> MovieMetadata {
         func value(_ key: String) -> String? {
             guard let raw = mpv_get_property_string(handle, key) else { return nil }
             defer { mpv_free(raw) }
@@ -157,18 +169,19 @@ struct MovieMetadata: Sendable {
         if !url.pathExtension.isEmpty { info.container = url.pathExtension.uppercased() }
         if let bytes = integer("file-size"), bytes >= 0 { info.fileSize = Int64(bytes) }
         info.duration = number("duration") ?? 0
-        let width = integer("video-params/w") ?? integer("current-tracks/video/demux-w") ?? 0
-        let height = integer("video-params/h") ?? integer("current-tracks/video/demux-h") ?? 0
-        let rotation = integer("video-params/rotate") ?? integer("current-tracks/video/demux-rotation") ?? 0
+        let video = tracks?.videoIndex.map { "track-list/\($0)/" } ?? "current-tracks/video/"
+        let width = integer("video-params/w") ?? integer(video + "demux-w") ?? 0
+        let height = integer("video-params/h") ?? integer(video + "demux-h") ?? 0
+        let rotation = integer("video-params/rotate") ?? integer(video + "demux-rotation") ?? 0
         let swapped = abs(rotation % 180) == 90
         info.width = swapped ? height : width
         info.height = swapped ? width : height
-        info.displayAspect = VideoGeometry.aspect(
+        info.displayAspect = tracks?.aspect ?? VideoGeometry.aspect(
             width: number("video-params/dw") ?? Double(width),
             height: number("video-params/dh") ?? Double(height), rotation: rotation)
-        info.frameRate = number("container-fps") ?? number("current-tracks/video/demux-fps") ?? 0
-        info.videoBitRate = number("current-tracks/video/demux-bitrate") ?? number("video-bitrate") ?? 0
-        info.videoCodec = codecLabel(value("current-tracks/video/codec"))
+        info.frameRate = number("container-fps") ?? number(video + "demux-fps") ?? 0
+        info.videoBitRate = number(video + "demux-bitrate") ?? number("video-bitrate") ?? 0
+        info.videoCodec = codecLabel(value(video + "codec"))
 
         var audio = value("current-tracks/audio/codec")
         // Headless probes never open an audio device or select an audio track.
@@ -179,7 +192,7 @@ struct MovieMetadata: Sendable {
             }
         }
         info.audioCodec = audio == nil ? "无音轨" : codecLabel(audio)
-        if integer("current-tracks/video/dolby-vision-profile") != nil {
+        if integer(video + "dolby-vision-profile") != nil {
             info.dynamicRange = "Dolby Vision"
         } else if let gamma = value("video-params/gamma") {
             switch gamma.lowercased() {

@@ -63,9 +63,9 @@ final class SystemPlayback {
 
     deinit { activation?.cancel() }
 
-    func load(_ movie: Movie, duration: TimeInterval) {
+    func load(_ movie: Movie, duration: TimeInterval?) {
         let key = movie.posterCacheKey
-        model.content = MovieContent(id: key, title: movie.name, duration: .finite(duration),
+        model.content = MovieContent(id: key, title: movie.name, duration: duration.map { .finite($0) },
             artwork: Artwork(id: key) { size in
                 let image = try await movie.posterArtwork(fitting: size)
                 return try ArtworkRepresentation(cgImage: image)
@@ -73,9 +73,9 @@ final class SystemPlayback {
     }
 
     // A timestamp lets iOS advance the clock without publishing every video tick.
-    func update(elapsed: TimeInterval, rate: Float, defaultRate: Float) {
+    func update(elapsed: TimeInterval, rate: Float, defaultRate: Float, buffering: Bool = false) {
         model.playbackSnapshot = MediaPlaybackSnapshot(
-            state: rate > 0 && rate.isFinite ? .playing(rate: rate) : .paused,
+            state: buffering ? .buffering : (rate > 0 && rate.isFinite ? .playing(rate: rate) : .paused),
             defaultPlaybackRate: defaultRate.isFinite && defaultRate > 0 ? defaultRate : 1,
             elapsedTime: elapsed, timestamp: .now
         )

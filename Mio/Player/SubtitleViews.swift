@@ -117,7 +117,7 @@ struct SubtitlePanel: View {
                 }
                 Text(page.rawValue).font(.headline)
                 Spacer()
-                if controller.loading { ProgressView().controlSize(.small) }
+                if controller.loading || controller.discovering { ProgressView().controlSize(.small) }
                 Button(action: close) {
                     Image(systemName: "xmark").font(.system(size: 13, weight: .semibold))
                         .frame(width: 30, height: 30)
@@ -164,7 +164,7 @@ struct SubtitlePanel: View {
         let candidates = controller.tracks.filter { $0.id != controller.primary }
         row("关闭", selected: additional ? controller.secondary == nil : !controller.isEnabled) {
             if additional {
-                controller.select(controller.primary)
+                controller.select(controller.primary, second: nil)
                 navigate(.tracks)
             } else { controller.select("") }
         }
@@ -174,7 +174,7 @@ struct SubtitlePanel: View {
                 if additional {
                     controller.select(controller.primary, second: track.id)
                     navigate(.tracks)
-                } else if controller.primary != track.id {
+                } else if controller.primary != track.id || controller.discovering {
                     controller.select(track.id)
                 }
             }

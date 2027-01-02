@@ -65,7 +65,9 @@ final class MovieLayer: CAMetalLayer {
 }
 
 private enum PlayerEvent: Sendable {
-    case ready(MovieMetadata)
+    case ready(MovieMetadata, videoOnly: Bool)
+    case waitingForVideo(Bool)
+    case restoredVideo(MovieMetadata)
     case clock(Double)
     case firstFrame
     case buffering(Bool)
@@ -91,6 +93,9 @@ private final class PlayerCore: @unchecked Sendable {
     private var lastTick: CFTimeInterval = 0
     private var ended = false
     private var background = false
+    private var tracks: MovieMetadata.Tracks?
+    private var deferredHook: UInt64?
+    private var needsVideoRefresh = false
 
     private func configure(_ layer: MovieLayer) -> Bool {
         if handle != nil { return true }
@@ -159,6 +164,7 @@ private final class PlayerCore: @unchecked Sendable {
             if url != nil {
                 send = nil
                 _ = execute(["stop"])
+                releaseDeferredHook(on: h)
                 while true {
                     let event = mpv_wait_event(h, 0).pointee
                     if event.event_id == MPV_EVENT_NONE { break }
@@ -166,6 +172,8 @@ private final class PlayerCore: @unchecked Sendable {
                 }
             }
             url = file
+            tracks = nil
+            needsVideoRefresh = background
             loaded = false
             published = false
             lastTick = 0
@@ -188,6 +196,10 @@ private final class PlayerCore: @unchecked Sendable {
             finishSeek(false)
             send = nil
             guard let h = handle else { return }
+            if deferredHook != nil {
+                _ = execute(["stop"])
+                releaseDeferredHook(on: h)
+            }
             mpv_set_wakeup_callback(h, nil, nil)
             mpv_terminate_destroy(h)
             handle = nil
@@ -205,8 +217,19 @@ private final class PlayerCore: @unchecked Sendable {
         queue.async { [self] in
             guard flag != background else { return }
             background = flag
-            if let h = handle {
+            guard let h = handle else { return }
+            if flag && !published { needsVideoRefresh = true }
+            if flag, tracks?.videoOnly == true {
+                // No audio clock to keep running. Never deselect the only stream.
+                mpv_set_property_string(h, "pause", "yes")
+                return
+            }
+            if flag || tracks?.videoOnly != true || deferredHook != nil {
                 mpv_set_property_string(h, "vid", flag ? "no" : "auto")
+            }
+            if !flag, deferredHook != nil {
+                releaseDeferredHook(on: h)
+                send?(.waitingForVideo(false))
             }
         }
     }
@@ -314,12 +337,37 @@ private final class PlayerCore: @unchecked Sendable {
 
     private func handleHook(_ event: mpv_event, on h: OpaquePointer, sizing: Bool) {
         guard let hook = event.data?.assumingMemoryBound(to: mpv_event_hook.self).pointee else { return }
-        defer { mpv_hook_continue(h, hook.id) }
-        guard sizing, let output else { return }
-        let aspect = MovieMetadata.preloadedAspect(h)
-        // This queue never runs on main and no main-thread caller waits on
-        // it. Commit the layer geometry before libmpv creates its swapchain.
-        DispatchQueue.main.sync { output.prepare(aspect: aspect) }
+        if sizing, let output {
+            tracks = MovieMetadata.preloadedTracks(h)
+            let aspect = tracks?.aspect
+            // Commit geometry before libmpv creates its swapchain.
+            DispatchQueue.main.sync { output.prepare(aspect: aspect) }
+            if background, tracks?.videoOnly == true {
+                // With vid=no this would fail with MPV_ERROR_NOTHING_TO_PLAY.
+                // Retain only the ID. Leave the queue free for foreground or teardown.
+                deferredHook = hook.id
+                send?(.waitingForVideo(true))
+                return
+            }
+        }
+        mpv_hook_continue(h, hook.id)
+    }
+
+    private func releaseDeferredHook(on h: OpaquePointer) {
+        guard let id = deferredHook else { return }
+        deferredHook = nil
+        mpv_hook_continue(h, id)
+    }
+
+    private func refreshVideo(on h: OpaquePointer) {
+        guard needsVideoRefresh, published, !background, let url else { return }
+        var width: Int64 = 0
+        guard mpv_get_property(h, "video-params/w", MPV_FORMAT_INT64, &width) >= 0, width > 0 else { return }
+        let info = MovieMetadata.fromMPV(h, url: url)
+        guard info.width > 0, info.height > 0, info.duration > 0 else { return }
+        needsVideoRefresh = false
+        send?(.restoredVideo(info))
+        send?(.firstFrame)
     }
 
     private func drain() {
@@ -332,21 +380,27 @@ private final class PlayerCore: @unchecked Sendable {
                 handleHook(event, on: h, sizing: true)
             case MPV_EVENT_FILE_LOADED:
                 loaded = true
+            case MPV_EVENT_VIDEO_RECONFIG:
+                refreshVideo(on: h)
             case MPV_EVENT_SEEK:
                 if pendingSeek != nil { didSeek = true }
             case MPV_EVENT_PLAYBACK_RESTART:
                 guard loaded, let url else { continue }
                 if !published {
-                    let info = MovieMetadata.fromMPV(h, url: url)
+                    // A foreground transition can arrive between demux and the
+                    // first audio restart. Use demux dimensions until the VO exists.
+                    let info = MovieMetadata.fromMPV(h, url: url, tracks: needsVideoRefresh ? tracks : nil)
                     guard info.duration.isFinite, info.duration > 0,
                           (info.width > 0 && info.height > 0) || background else {
                         send?(.failure("无法读取视频轨道或时长，请检查影片是否完整。"))
                         continue
                     }
                     published = true
-                    send?(.ready(info))
+                    send?(.ready(info, videoOnly: tracks?.videoOnly == true))
                 }
-                if !background { send?(.firstFrame) }
+                if needsVideoRefresh {
+                    refreshVideo(on: h)
+                } else if !background { send?(.firstFrame) }
                 if didSeek {
                     var position = 0.0
                     if mpv_get_property(h, "time-pos", MPV_FORMAT_DOUBLE, &position) >= 0 {
@@ -380,8 +434,11 @@ final class MPVPlayer {
     private var values: [String: String] = [:]
     private(set) var rate: Float = 0
     private(set) var buffering = false
+    private(set) var videoOnly = false
     var isMoving: Bool { rate > 0 && !buffering }
     var onReady: ((MovieMetadata) -> Void)?
+    var onWaitingForVideo: ((Bool) -> Void)?
+    var onRestoredVideo: ((MovieMetadata) -> Void)?
     var onFailure: ((String) -> Void)?
     var onEnd: (() -> Void)?
     var onClock: (() -> Void)?
@@ -404,6 +461,7 @@ final class MPVPlayer {
         rate = 0
         clock = 0
         buffering = false
+        videoOnly = false
         hasFrame = false
         layoutReady()
     }
@@ -417,7 +475,11 @@ final class MPVPlayer {
             DispatchQueue.main.async {
                 guard let self, token == self.generation, !self.closed else { return }
                 switch event {
-                case .ready(let metadata): self.onReady?(metadata)
+                case .ready(let metadata, let videoOnly):
+                    self.videoOnly = videoOnly
+                    self.onReady?(metadata)
+                case .waitingForVideo(let waiting): self.onWaitingForVideo?(waiting)
+                case .restoredVideo(let metadata): self.onRestoredVideo?(metadata)
                 case .failure(let message): self.onFailure?(message)
                 case .firstFrame: self.hasFrame = true; self.onFrame?()
                 case .ended: self.onEnd?()
