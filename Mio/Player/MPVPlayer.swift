@@ -100,6 +100,9 @@ private final class PlayerCore: @unchecked Sendable {
         let required = [
             "vo": "gpu-next", "gpu-api": "vulkan", "gpu-context": "moltenvk",
             "access-references": "no", "hwdec": "videotoolbox", "pause": "yes", "keep-open": "yes",
+            // On iOS this prevents AudioUnit from adding mixWithOthers when
+            // it opens or replaces the app's nonmixing playback session.
+            "audio-exclusive": "yes",
             "sub-auto": "no", "sid": "no", "secondary-sid": "no",
             // The host already aspect-fits the Metal layer. Never inset it again.
             "keepaspect": "no",

@@ -140,15 +140,63 @@ static void probe(mpv_handle *ctx, const char *seconds, double expected_x) {
     }
 }
 
+static int flag(mpv_handle *ctx, const char *key) {
+    int value = 0;
+    check(mpv_get_property(ctx, key, MPV_FORMAT_FLAG, &value), key);
+    return value;
+}
+
+// Reuse the same player across A -> B -> A. Exercise mpv's real EOF pause,
+// old output teardown, paused load and unpause, with no physical audio device.
+static void advance(mpv_handle *ctx, const char *next) {
+    const char *seek[] = {"seek", "3.5", "absolute+exact", NULL};
+    check(mpv_command(ctx, seek), "seek near end");
+    wait_for_frame(ctx);
+    check(mpv_set_property_string(ctx, "pause", "no"), "play to end");
+    int64_t deadline = mpv_get_time_us(ctx) + 5000000;
+    while (!flag(ctx, "eof-reached") || !flag(ctx, "pause")) {
+        if (mpv_get_time_us(ctx) > deadline) fail("no EOF pause");
+        mpv_wait_event(ctx, 0.05);
+    }
+    const char *stop[] = {"stop", NULL};
+    check(mpv_command(ctx, stop), "close old file");
+    deadline = mpv_get_time_us(ctx) + 5000000;
+    while (mpv_wait_event(ctx, 0.05)->event_id != MPV_EVENT_END_FILE) {
+        if (mpv_get_time_us(ctx) > deadline) fail("old file did not close");
+    }
+    sized = 0;
+    check(mpv_set_property_string(ctx, "pause", "yes"), "load paused");
+    const char *load[] = {"loadfile", next, "replace", NULL};
+    check(mpv_command(ctx, load), "open next file");
+    wait_for_frame(ctx);
+    if (!flag(ctx, "pause") || !flag(ctx, "audio-exclusive")) fail("lost playback options");
+    char *ao = mpv_get_property_string(ctx, "current-ao");
+    if (!ao || strcmp(ao, "null")) fail("test audio output was not opened");
+    mpv_free(ao);
+    double start = 0, now = 0;
+    check(mpv_get_property(ctx, "time-pos", MPV_FORMAT_DOUBLE, &start), "new start");
+    if (!isfinite(start) || fabs(start) > 0.15) fail("expected start of new file");
+    check(mpv_set_property_string(ctx, "pause", "no"), "start next file");
+    deadline = mpv_get_time_us(ctx) + 5000000;
+    do {
+        if (mpv_get_time_us(ctx) > deadline) fail("next file stayed on its first frame");
+        mpv_wait_event(ctx, 0.05);
+        check(mpv_get_property(ctx, "time-pos", MPV_FORMAT_DOUBLE, &now), "advancing clock");
+    } while (now - start < 0.25);
+    if (!isfinite(now) || flag(ctx, "pause")) fail("new file paused unexpectedly");
+    printf("Handoff: %.3f -> %.3f seconds, playing\n", start, now);
+}
+
 int main(int argc, char **argv) {
-    if (argc != 4) fail("expected MP4, ASS and font directory paths");
+    if (argc != 5) fail("expected two MP4 paths, ASS and font directory");
     alarm(45);
     mpv_handle *ctx = mpv_create();
     if (!ctx) fail("mpv_create failed");
     const char *settings[][2] = {
         {"config", "no"}, {"load-scripts", "no"}, {"terminal", "yes"},
         {"msg-level", "all=warn"}, {"vo", "null"}, {"hwdec", "no"},
-        {"audio", "no"}, {"pause", "yes"}, {"screenshot-sw", "yes"},
+        {"ao", "null"}, {"audio-exclusive", "yes"}, {"keep-open-pause", "yes"},
+        {"pause", "yes"}, {"screenshot-sw", "yes"},
         {"keepaspect", "no"}, {"sub-auto", "no"}, {"sid", "no"}, {"secondary-sid", "no"},
         {"keep-open", "yes"}, {"access-references", "no"}, {"autoload-files", "no"},
         {"secondary-sub-ass-override", "no"},
@@ -168,9 +216,9 @@ int main(int argc, char **argv) {
     const char *attach[] = {"sub-add", argv[2], "auto", "Mio", NULL};
     check(mpv_command(ctx, attach), "sub-add");
     char *count = mpv_get_property_string(ctx, "track-list/count");
-    char *path = mpv_get_property_string(ctx, "track-list/1/external-filename");
-    char *sid = mpv_get_property_string(ctx, "track-list/1/id");
-    if (!count || atoi(count) != 2 || !path || strcmp(path, argv[2]) || !sid)
+    char *path = mpv_get_property_string(ctx, "track-list/2/external-filename");
+    char *sid = mpv_get_property_string(ctx, "track-list/2/id");
+    if (!count || atoi(count) != 3 || !path || strcmp(path, argv[2]) || !sid)
         fail("subtitle track not found after sub-add");
     check(mpv_set_property_string(ctx, "sid", sid), "select external ASS");
     mpv_free(count);
@@ -181,6 +229,8 @@ int main(int argc, char **argv) {
     probe(ctx, "2.5", 238);
     probe(ctx, "3.5", -1);
     probe(ctx, "0.5", 78);
+    advance(ctx, argv[4]);
+    advance(ctx, argv[1]);
     mpv_terminate_destroy(ctx);
     puts("PlaybackSmoke passed: decoded frame, styled text, CJK fallback, moving ASS drawing, end time, backward seek.");
     return EXIT_SUCCESS;

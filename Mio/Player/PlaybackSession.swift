@@ -77,8 +77,8 @@ final class PlaybackSession: ObservableObject, Identifiable {
         waitingForPresentation = waitForPresentation
         sessionActive = true
         let audio = AVAudioSession.sharedInstance()
-        try? audio.setCategory(.playback, mode: .moviePlayback)
-        try? audio.setActive(true)
+        // Configure before opening mpv. We check again once its output is ready.
+        _ = SystemPlayback.activateAudio(audio)
         let center = NotificationCenter.default
         player.onEnd = { [weak self] in
             guard let self, self.sessionActive, self.playing, !self.scrubbing, self.seekWorker == nil else { return }
@@ -87,9 +87,12 @@ final class PlaybackSession: ObservableObject, Identifiable {
         player.onFailure = { [weak self] message in self?.fail(message) }
         player.onClock = { [weak self] in self?.tick() }
         player.onBuffering = { [weak self] in self?.syncSystemPlayback() }
-        // Losing the audio session is different from opening Control Center.
-        // A real interruption or a lost output stays paused until the user plays.
-        observers.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: audio, queue: .main) { [weak self] _ in
+        // mpv deactivates our session when closing the old audio output. Its
+        // notification may arrive even after the next movie becomes ready.
+        observers.append(center.addObserver(forName: AVAudioSession.didBecomeInactiveNotification, object: audio, queue: .main) { [weak self] note in
+            let context = note.userInfo?[AVAudioSession.deactivationContextKey] as? AVAudioSession.DeactivationContext
+            guard context?.source != .app else { return }
+            // System interruptions and unknown causes still require a manual resume.
             MainActor.assumeIsolated { self?.pause() }
         })
         observers.append(center.addObserver(forName: AVAudioSession.routeChangeNotification, object: audio, queue: .main) { [weak self] note in
@@ -113,6 +116,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
 
     private func open(_ next: Movie, via origin: MovieOpening) {
         opening = origin
+        systemPlayback?.cancelActivation()
         loader?.cancel()
         seekWorker?.cancel()
         seekWorker = nil
@@ -191,25 +195,28 @@ final class PlaybackSession: ObservableObject, Identifiable {
         guard sessionActive, ready, let systemPlayback, seekWorker == nil, !scrubbing else { return }
         let moving = playing && player.isMoving
         systemPlayback.update(elapsed: transportTime, rate: moving ? player.rate : 0, defaultRate: Float(rate))
+        if moving {
+            systemPlayback.activate(foreground: scenePhase == .active)
+        } else {
+            systemPlayback.cancelActivation()
+        }
     }
 
     private func applyRate() {
         defer { syncSystemPlayback() }
         guard sessionActive, !waitingForPresentation, ready, !scrubbing, seekWorker == nil, playing else { return }
-        do {
-            try AVAudioSession.sharedInstance().setActive(true)
-        } catch {
+        guard SystemPlayback.activateAudio(.sharedInstance()) else {
             pause()
             return
         }
         guard playing else { return }
         player.play(at: speed)
-        systemPlayback?.activate(foreground: scenePhase == .active)
         UIApplication.shared.isIdleTimerDisabled = true
     }
 
     func pause() {
         playing = false
+        systemPlayback?.cancelActivation()
         holding = false
         player.pause()
         UIApplication.shared.isIdleTimerDisabled = false
@@ -290,6 +297,7 @@ final class PlaybackSession: ObservableObject, Identifiable {
         finished = false
         progress.pending = .init(seconds: position, kind: kind)
         guard seekWorker == nil else { return }
+        systemPlayback?.cancelActivation()
         player.pause()
         seekWorker = Task { [weak self] in
             guard let self, !Task.isCancelled, item == self.movie.id else { return }
@@ -359,14 +367,12 @@ final class PlaybackSession: ObservableObject, Identifiable {
     func updateScenePhase(_ phase: ScenePhase) {
         guard sessionActive, phase != scenePhase else { return }
         scenePhase = phase
+        systemPlayback?.cancelActivation()
         player.setBackground(phase == .background)
         if phase == .active {
             // Read the running clock without restarting a paused player or seeking.
             tick()
             syncSystemPlayback()
-            if playing, player.isMoving {
-                systemPlayback?.activate(foreground: true)
-            }
         } else {
             // System overlays can cancel touches without delivering their end events.
             finishScrubIfNeeded()

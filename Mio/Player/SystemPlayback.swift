@@ -1,11 +1,30 @@
+import AVFoundation
 import Foundation
 import NowPlaying
 import Observation
+import OSLog
+import UIKit
 
 /// One local media session follows the player across queue changes. The model
 /// never retains the player, so closing the player also removes its controls.
 @MainActor
 final class SystemPlayback {
+    private static let log = Logger(subsystem: "org.mioplayer.ios", category: "Playback")
+
+    static func activateAudio(_ audio: AVAudioSession) -> Bool {
+        do {
+            if audio.category != .playback || audio.mode != .moviePlayback ||
+                audio.categoryOptions.contains(.mixWithOthers) {
+                try audio.setCategory(.playback, mode: .moviePlayback, options: [])
+            }
+            try audio.setActive(true)
+            return true
+        } catch {
+            log.error("Audio activation failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
     @MainActor @Observable
     fileprivate final class Model: MediaSessionRepresentable {
         let id: String
@@ -62,16 +81,36 @@ final class SystemPlayback {
         )
     }
 
+    func cancelActivation() {
+        activation?.cancel()
+        activation = nil
+    }
+
     func activate(foreground: Bool) {
         guard activation == nil, !session.isApplicationPrimary || (foreground && !session.isSystemPrimary) else { return }
         activation = Task { [weak self, weak session] in
-            defer { self?.activation = nil }
-            guard let session, !Task.isCancelled else { return }
-            if !session.isApplicationPrimary {
-                try? await session.requestToBecomeApplicationPrimary()
-            }
-            if foreground, !Task.isCancelled, !session.isSystemPrimary {
-                try? await session.requestToBecomeSystemPrimary()
+            // A cancelled task can finish after its replacement has started.
+            defer { if !Task.isCancelled { self?.activation = nil } }
+            guard let session else { return }
+            // AudioUnit may still be starting when we publish the first snapshot.
+            // Give it one more chance without polling during playback.
+            for attempt in 0...1 {
+                if attempt > 0 {
+                    try? await Task.sleep(for: .milliseconds(350))
+                }
+                guard !Task.isCancelled else { return }
+                do {
+                    if !session.isApplicationPrimary {
+                        try await session.requestToBecomeApplicationPrimary()
+                    }
+                    guard !Task.isCancelled, foreground, UIApplication.shared.applicationState == .active,
+                          !session.isSystemPrimary else { return }
+                    try await session.requestToBecomeSystemPrimary()
+                    if session.isSystemPrimary { return }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    Self.log.error("Now Playing activation failed: \(error.localizedDescription, privacy: .public)")
+                }
             }
         }
     }

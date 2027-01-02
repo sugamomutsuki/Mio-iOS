@@ -26,6 +26,7 @@ Mio 是一款 iPhone 本地视频播放器。界面和手势沿用 [Nagi 1.1.21]
 - 「更多」里可查看并调整播放速度、查看影片参数、设置播完暂停、连续播放、单片循环和列表循环。氛围模式可在「设置」的「播放」分组里开关。
 - 相机按钮按视频帧尺寸导出 PNG。开启「截图包含字幕」后合成字幕。静态 PNG 不保留视频动态 HDR 元数据。
 - 支持断点续播、后台音频、系统「正在播放」和锁屏控制。进入后台会停止画面渲染及氛围取色。
+- 连续播放在列表末尾停止，列表循环回到第一部从头播放。换片时保留播放状态，来电中断或耳机断开后需手动继续。
 
 ## 构建和验证
 
@@ -33,6 +34,6 @@ Mio 是一款 iPhone 本地视频播放器。界面和手势沿用 [Nagi 1.1.21]
 
 使用 Xcode 27 和 iOS 27 SDK 打开 `Mio.xcodeproj`，选择 Mio scheme。首次构建需要下载固定版本的 MPVKit 1.1.1。真机安装需要签名，应用标识为 `org.mioplayer.ios`。
 
-运行 `bash ci/build.sh` 会执行历史记录、画面尺寸、播放列表、进度和字幕测试，编译 iPhone arm64 应用，生成 `output/Mio-1.0.2-unsigned.ipa`。运行 `bash ci/PlaybackSmoke/run.sh` 可在 macOS 用独立素材验证 libmpv 解码、首帧前尺寸读取、简繁中文字形、字幕绘图和跳转。两者均无需启动模拟器。设备上的 Metal 显示、触觉与后台音频需要真机验证。
+运行 `bash ci/build.sh` 会执行历史记录、画面尺寸、播放列表、进度和字幕测试，编译 iPhone arm64 应用，生成 `output/Mio-1.0.3-unsigned.ipa`。运行 `bash ci/PlaybackSmoke/run.sh` 可在 macOS 用独立素材验证 libmpv 解码、首帧前尺寸读取、简繁中文字形、字幕绘图、跳转以及连续换片后的进度。两者均无需启动模拟器。设备上的 Metal 显示、触觉与后台音频需要真机验证。
 
 依赖的版本、来源、重建方法和许可文本见 [第三方组件说明](Mio/Licenses/ThirdPartyNotices.txt)。
